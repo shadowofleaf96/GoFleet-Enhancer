@@ -35,6 +35,70 @@ function getDayAndFormattedDateFr(dateStr = null) {
   return { dayName, dateFormatted, dayFull, dateIso, dateFile };
 }
 
+function parseIsoDateOrNull(dateStr = null) {
+  if (!dateStr || typeof dateStr !== "string") return null;
+  const s = dateStr.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) return s.slice(0, 10);
+  const frMatch = s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (frMatch) return `${frMatch[3]}-${frMatch[2]}-${frMatch[1]}`;
+  return null;
+}
+
+function toIsoDateStr(dateStr = null) {
+  const explicit = parseIsoDateOrNull(dateStr);
+  if (explicit) return explicit;
+  if (dateStr) {
+    const parsed = new Date(dateStr);
+    if (!isNaN(parsed.getTime())) {
+      const y = parsed.getFullYear();
+      const m = String(parsed.getMonth() + 1).padStart(2, "0");
+      const d = String(parsed.getDate()).padStart(2, "0");
+      return `${y}-${m}-${d}`;
+    }
+  }
+  const today = new Date();
+  return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+}
+
+function filterParcelsForDayAndTournee(parcels, targetIso, targetTourneeId = null) {
+  const tIso = parseIsoDateOrNull(targetIso);
+  const tTid = targetTourneeId && targetTourneeId !== "N/A" ? String(targetTourneeId).trim() : "";
+  return (Array.isArray(parcels) ? parcels : []).filter((p) => {
+    if (!p) return false;
+    const pIso = parseIsoDateOrNull(p.date);
+    if (tIso && pIso && pIso !== tIso) return false;
+    const pTid = p.tourneeId && p.tourneeId !== "N/A" ? String(p.tourneeId).trim() : "";
+    if (tTid && pTid && pTid !== tTid) return false;
+    return true;
+  });
+}
+
+function isNonDeliveredEntryForDate(entry, targetIso, expectedTourneeId = null, fromTargetHist = false, knownTourneeIds = null) {
+  if (!entry || typeof entry !== "object") return false;
+  const tIso = parseIsoDateOrNull(targetIso);
+  if (!tIso) return false;
+
+  const eTid = entry.tourneeId && entry.tourneeId !== "N/A" ? String(entry.tourneeId).trim() : "";
+  const expTid = expectedTourneeId && expectedTourneeId !== "N/A" ? String(expectedTourneeId).trim() : "";
+  if (expTid && eTid && expTid !== eTid) return false;
+
+  const eIso = parseIsoDateOrNull(entry.dateIso) || parseIsoDateOrNull(entry.date);
+  if (eIso && eIso !== tIso) return false;
+
+  const rawParcels = Array.isArray(entry.parcels) ? entry.parcels : [];
+  if (rawParcels.length > 0) {
+    const validForDay = filterParcelsForDayAndTournee(rawParcels, tIso, expTid || eTid);
+    if (validForDay.length === 0) return false;
+  }
+
+  if (eIso === tIso) return true;
+  if (fromTargetHist) return true;
+  if (eTid && expTid && eTid === expTid) return true;
+  if (eTid && knownTourneeIds && knownTourneeIds.has(eTid)) return true;
+  return false;
+}
+
 function classifyParcelAjournAnnule(parcel) {
   const st = String(parcel?.statut || "").toLowerCase();
   const rs = String(parcel?.raisonAnnulation || "").toLowerCase();
@@ -184,47 +248,73 @@ async function fetchAiRiderSlaComments(riderPayloads) {
 async function generateDeliveryExcel(customData = null, targetDateStr = null) {
   try {
     let deliveryBoys = customData;
-    const stored = await chrome.storage.local.get([
-      "deliveryBoys",
-      "gofleet_non_delivered_by_rider",
-      "gofleet_non_delivered_history",
-    ]);
+    let effectiveDateStr = targetDateStr;
+    const requestedIso = toIsoDateStr(effectiveDateStr);
+    const stored = await chrome.storage.local.get({
+      deliveryBoys: [],
+      deliveryBoysDate: "",
+      caissier_history: {},
+      gofleet_non_delivered_by_rider: {},
+      gofleet_non_delivered_history: {},
+    });
     if (!deliveryBoys || !deliveryBoys.length) {
-      deliveryBoys = stored.deliveryBoys || [];
+      const histBoys = (stored.caissier_history || {})[requestedIso]?.deliveryBoys;
+      if (histBoys && histBoys.length > 0) {
+        deliveryBoys = histBoys;
+      } else if (stored.deliveryBoys && stored.deliveryBoys.length > 0) {
+        const storedDateIso = parseIsoDateOrNull(stored.deliveryBoysDate);
+        if (!effectiveDateStr && storedDateIso) {
+          effectiveDateStr = storedDateIso;
+          deliveryBoys = stored.deliveryBoys;
+        } else if (!storedDateIso || storedDateIso === requestedIso) {
+          deliveryBoys = stored.deliveryBoys;
+        } else {
+          deliveryBoys = [];
+        }
+      }
     }
 
     if (!deliveryBoys || !deliveryBoys.length) {
-      alert("Aucune donnée de livreur disponible pour l'export.");
+      alert(`Aucune donnée de livreur disponible pour l'export (${requestedIso}).`);
       return;
     }
 
-    const { dayName, dateFormatted, dayFull, dateIso } = getDayAndFormattedDateFr(targetDateStr);
+    const { dayName, dateFormatted, dayFull, dateIso } = getDayAndFormattedDateFr(effectiveDateStr);
     const historyForDate = (stored.gofleet_non_delivered_history || {})[dateIso] || {};
     const byRiderMap = stored.gofleet_non_delivered_by_rider || {};
-    const nonDeliveredMap = { ...byRiderMap, ...historyForDate };
     const normalizeRiderKey = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
-    const toIsoSafe = (ds) => {
-      if (!ds) return null;
-      if (/^\d{4}-\d{2}-\d{2}$/.test(ds)) return ds;
-      if (/^\d{2}\/\d{2}\/\d{4}$/.test(ds)) {
-        const [d, m, y] = ds.split("/");
-        return `${y}-${m}-${d}`;
+    const knownTourneeIds = new Set(
+      deliveryBoys.map((b) => b?.tourneeId && String(b.tourneeId).trim()).filter((id) => id && id !== "N/A")
+    );
+    const tourneeByRiderName = new Map();
+    deliveryBoys.forEach((b) => {
+      if (b?.name && b?.tourneeId && b.tourneeId !== "N/A") {
+        tourneeByRiderName.set(normalizeRiderKey(b.name), String(b.tourneeId).trim());
       }
-      return null;
-    };
+    });
+
     const nonDeliveredByRider = new Map();
     const nonDeliveredByTournee = new Map();
-    Object.entries(nonDeliveredMap).forEach(([k, v]) => {
-      const tagged = historyForDate[k] === v ? { ...v, __fromDateHistory: true } : v;
-      nonDeliveredByRider.set(normalizeRiderKey(k), tagged);
-      if (v && v.tourneeId) nonDeliveredByTournee.set(String(v.tourneeId), tagged);
-    });
+    const registerEntry = (k, v, fromHist) => {
+      const expectedTid = tourneeByRiderName.get(normalizeRiderKey(v?.livreur || k)) || null;
+      if (!isNonDeliveredEntryForDate(v, dateIso, expectedTid, fromHist, knownTourneeIds)) return;
+      const cleanParcels = filterParcelsForDayAndTournee(v.parcels || [], dateIso, v.tourneeId || expectedTid);
+      if (Array.isArray(v.parcels) && v.parcels.length > 0 && cleanParcels.length === 0) return;
+      const cleanEntry = { ...v, parcels: cleanParcels, __fromDateHistory: fromHist };
+      const rKey = normalizeRiderKey(v.livreur || k);
+      if (!nonDeliveredByRider.has(rKey) || fromHist) nonDeliveredByRider.set(rKey, cleanEntry);
+      if (v.tourneeId && v.tourneeId !== "N/A" && (!nonDeliveredByTournee.has(String(v.tourneeId)) || fromHist)) {
+        nonDeliveredByTournee.set(String(v.tourneeId), cleanEntry);
+      }
+    };
+    Object.entries(byRiderMap).forEach(([k, v]) => registerEntry(k, v, false));
+    Object.entries(historyForDate).forEach(([k, v]) => registerEntry(k, v, true));
     const wb = await XlsxPopulate.fromBlankAsync();
     const ws = wb.sheet(0);
     ws.name(`SYNTHESE_${dateIso}`);
     ws.gridLinesVisible(true);
 
-    // Column Widths (12 columns A to L)
+    // Column Widths (10 columns A to J)
     const colWidths = {
       A: 6,   // N°
       B: 22,  // Date / Jour
@@ -235,9 +325,7 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
       G: 18,  // Annulé
       H: 19,  // Retours Récupérés
       I: 21,  // Retours Non Récupérés
-      J: 20,  // Taux de Livraison (%)
-      K: 50,  // Analyse des Écarts
-      L: 74   // Commentaire (Défense SLA 80%)
+      J: 24   // Taux de Livraison (%)
     };
     for (const [col, w] of Object.entries(colWidths)) {
       ws.column(col).width(w);
@@ -245,7 +333,7 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
 
     // Row 1: Header Banner
     ws.row(1).height(38);
-    ws.range("A1:L1").merged(true).value("MARJANE MALL • SUIVI QUOTIDIEN DE LIVRAISON & CONTRÔLE DE CAISSE")
+    ws.range("A1:J1").merged(true).value("MARJANE MALL • SUIVI QUOTIDIEN DE LIVRAISON & CONTRÔLE DE CAISSE")
       .style({
         fill: "0F172A",
         fontColor: "FFFFFF",
@@ -258,7 +346,7 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
 
     // Row 2: Subtitle Metadata
     ws.row(2).height(20);
-    ws.range("A2:L2").merged(true).value(
+    ws.range("A2:J2").merged(true).value(
       `📅 Jour d'activité : ${dayFull} | 🛵 ${deliveryBoys.length} livreur(s) actif(s) | Export mis à jour automatiquement via GoFleet Enhancer`
     ).style({
       fill: "1E293B",
@@ -328,7 +416,7 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
     styleCard("E", "F", "✅ TOTAL COLIS LIVRÉS", "ECFDF5", "065F46", `SUM(E${startRow}:E${endRow})`, "059669", "A7F3D0", false, false, false);
     styleCard("G", "G", "⏸️ COLIS AJOURNÉ", "FFFBEB", "B45309", `SUM(F${startRow}:F${endRow})`, "D97706", "FDE68A", false, false, false);
     styleCard("H", "H", "❌ COLIS ANNULÉ", "FFF1F2", "9F1239", `SUM(G${startRow}:G${endRow})`, "E11D48", "FECDD3", false, false, false);
-    styleCard("I", "L", "🎯 TAUX LIVRAISON GLOBAL", "EFF6FF", "1E40AF", "IF(C5>0, E5/C5, 0)", "2563EB", "2563EB", true, false, true);
+    styleCard("I", "J", "🎯 TAUX LIVRAISON GLOBAL", "EFF6FF", "1E40AF", "IF(C5>0, E5/C5, 0)", "2563EB", "2563EB", true, false, true);
 
     // Row 7: Spacer
     ws.row(7).height(10);
@@ -346,8 +434,6 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
       { col: "H", text: "Retours Récupérés" },
       { col: "I", text: "Retours Non Récupérés" },
       { col: "J", text: "Taux de Livraison (%)" },
-      { col: "K", text: "Analyse des Écarts" },
-      { col: "L", text: "Commentaire (Défense SLA 80%)" },
     ];
 
     headers.forEach((h) => {
@@ -364,61 +450,53 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
       });
     });
 
-    const preparedRows = deliveryBoys.map((entry) => {
+    const isValidParcelItem = (p) => {
+      if (!p) return false;
+      const st = String(p.statut || "").toLowerCase();
+      const code = String(p.colis || "").trim().toUpperCase();
+      if (code.startsWith("RET")) return false;
+      return !(
+        st.includes("retour") ||
+        st.includes("récupér") ||
+        st.includes("recupere") ||
+        st.includes("reçu hub") ||
+        st.includes("recu hub") ||
+        st.includes("reçu au hub") ||
+        st.includes("recu au hub") ||
+        st.includes("affecté") ||
+        st.includes("affecte") ||
+        st.includes("assigné") ||
+        st.includes("assigne") ||
+        st.includes("ramassage")
+      );
+    };
+
+    deliveryBoys.forEach((entry, index) => {
+      const r = startRow + index;
+      const bg = (index % 2 === 0) ? "FFFFFF" : "F8FAFC";
       const totalC = Number(entry.totalColis) || 0;
       const livC = Number(entry.livree) || 0;
       const nonLivC = Number(entry.nonLivree) || 0;
       const retRec = Number(entry.retourRecupere) || 0;
       const retNonRec = Number(entry.retourNonRecupere) || 0;
-      const rate = totalC > 0 ? livC / totalC : 0;
 
-      // Resolve Ajourné & Annulé from entry (live enriched) or cached TraitementLivreur parcels
-      const cachedND =
+      // Resolve Ajourné & Annulé strictly from same-day + same-tournee parcels (zero cross-day mixing)
+      const rawCached =
         (entry.tourneeId && nonDeliveredByTournee.get(String(entry.tourneeId))) ||
         nonDeliveredByRider.get(normalizeRiderKey(entry.name));
-      const cachedIso = cachedND?.dateIso ? toIsoSafe(cachedND.dateIso) : toIsoSafe(cachedND?.date);
-      const isAdjacentDay =
-        cachedIso &&
-        Math.abs(new Date(cachedIso).getTime() - new Date(dateIso).getTime()) <= 86400000;
-      const sameTournee =
-        entry.tourneeId && cachedND?.tourneeId && String(entry.tourneeId) === String(cachedND.tourneeId);
-      const sameDateCached =
-        !!cachedND &&
-        (!!cachedND.__fromDateHistory ||
-          sameTournee ||
-          !cachedND.date ||
-          cachedND.date === dateFormatted ||
-          cachedND.date === dateIso ||
-          cachedIso === dateIso ||
-          isAdjacentDay);
+      const cachedND =
+        rawCached &&
+        isNonDeliveredEntryForDate(rawCached, dateIso, entry.tourneeId, !!rawCached.__fromDateHistory, knownTourneeIds)
+          ? rawCached
+          : null;
 
-      let ajourneC = typeof entry.ajourne === "number" ? entry.ajourne : null;
-      let annuleC = typeof entry.annule === "number" ? entry.annule : null;
+      let ajourneC = nonLivC === 0 ? 0 : typeof entry.ajourne === "number" ? entry.ajourne : null;
+      let annuleC = nonLivC === 0 ? 0 : typeof entry.annule === "number" ? entry.annule : null;
 
-      const isValidParcelItem = (p) => {
-        if (!p) return false;
-        const st = String(p.statut || "").toLowerCase();
-        const code = String(p.colis || "").trim().toUpperCase();
-        if (code.startsWith("RET")) return false;
-        return !(
-          st.includes("retour") ||
-          st.includes("récupér") ||
-          st.includes("recupere") ||
-          st.includes("reçu hub") ||
-          st.includes("recu hub") ||
-          st.includes("reçu au hub") ||
-          st.includes("recu au hub") ||
-          st.includes("affecté") ||
-          st.includes("affecte") ||
-          st.includes("assigné") ||
-          st.includes("assigne") ||
-          st.includes("ramassage")
-        );
-      };
-
-      const validCachedParcels = sameDateCached && Array.isArray(cachedND.parcels)
-        ? cachedND.parcels.filter(isValidParcelItem)
-        : [];
+      const validCachedParcels =
+        nonLivC > 0 && cachedND && Array.isArray(cachedND.parcels)
+          ? filterParcelsForDayAndTournee(cachedND.parcels, dateIso, entry.tourneeId).filter(isValidParcelItem)
+          : [];
 
       if (validCachedParcels.length > 0) {
         let aCnt = 0;
@@ -433,41 +511,7 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
       if (ajourneC === null) ajourneC = 0;
       if (annuleC === null) annuleC = 0;
 
-      const slaInfo = buildRiderSlaDefenseComment({
-        totalC,
-        livC,
-        ajourneC,
-        annuleC,
-        retNonRec,
-        parcels: validCachedParcels,
-        focusCat: "all",
-      });
-
-      return {
-        entry, totalC, livC, nonLivC, retRec, retNonRec, rate, ajourneC, annuleC, validCachedParcels,
-        analyseTxt: slaInfo.analyse,
-        commentTxt: slaInfo.comment,
-      };
-    });
-
-    const aiCommentsMap = await fetchAiRiderSlaComments(
-      preparedRows.map((p) => ({
-        livreur: p.entry.name,
-        total: p.totalC,
-        livres: p.livC,
-        ajournes: p.ajourneC,
-        annules: p.annuleC,
-        motifs: p.validCachedParcels.map((x) => ({ statut: x.statut, motif: x.raisonAnnulation || "" })),
-      }))
-    );
-
-    preparedRows.forEach((item, index) => {
-      const r = startRow + index;
-      const bg = (index % 2 === 0) ? "FFFFFF" : "F8FAFC";
-      const { entry, totalC, livC, retRec, retNonRec, rate, ajourneC, annuleC, analyseTxt, commentTxt } = item;
-      const aiText = aiCommentsMap[entry.name] || aiCommentsMap[normalizeRiderKey(entry.name)];
-      const finalComment = aiText && String(aiText).trim() ? String(aiText).trim() : commentTxt;
-
+      ws.row(r).height(24);
       ws.cell("A" + r).value(index + 1).style({ fill: bg, fontColor: "64748B", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
       ws.cell("B" + r).value(dayFull).style({ fill: bg, fontColor: "475569", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
       ws.cell("C" + r).value(entry.name).style({ fill: bg, fontColor: "1E293B", bold: true, horizontalAlignment: "left", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
@@ -478,12 +522,6 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
       ws.cell("H" + r).value(retRec).style({ fill: bg, fontColor: "0D9488", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
       ws.cell("I" + r).value(retNonRec).style({ fill: bg, fontColor: "64748B", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
       ws.cell("J" + r).formula(`IF(D${r}>0, E${r}/D${r}, 0)`).style({ fill: bg, fontColor: "2563EB", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "0.0%" });
-
-      const analysisColor = totalC === 0 ? "64748B" : rate >= 0.9 ? "065F46" : rate >= 0.8 ? "92400E" : "9F1239";
-      ws.cell("K" + r).value(analyseTxt).style({ fill: bg, fontColor: "334155", fontSize: 9, horizontalAlignment: "left", verticalAlignment: "center", wrapText: true, border: "thin", borderColor: "E2E8F0" });
-      ws.cell("L" + r).value(finalComment).style({ fill: bg, fontColor: analysisColor, fontSize: 9, bold: rate < 0.8, horizontalAlignment: "left", verticalAlignment: "center", wrapText: true, border: "thin", borderColor: "E2E8F0" });
-      const neededLines = Math.max(Math.ceil(analyseTxt.length / 44), Math.ceil(finalComment.length / 66));
-      ws.row(r).height(Math.max(36, neededLines * 15 + 10));
     });
 
     // Total row
@@ -498,8 +536,6 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
     ws.cell(`H${totalRow}`).formula(`SUM(H${startRow}:H${endRow})`).style({ fill: "0F172A", fontColor: "2DD4BF", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A", numberFormat: "#,##0" });
     ws.cell(`I${totalRow}`).formula(`SUM(I${startRow}:I${endRow})`).style({ fill: "0F172A", fontColor: "CBD5E1", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A", numberFormat: "#,##0" });
     ws.cell(`J${totalRow}`).formula(`IF(D${totalRow}>0, E${totalRow}/D${totalRow}, 0)`).style({ fill: "0F172A", fontColor: "60A5FA", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A", numberFormat: "0.0%" });
-    ws.cell(`K${totalRow}`).formula(`"Taux global : " & TEXT(J${totalRow},"0.0%") & " (" & E${totalRow} & "/" & D${totalRow} & " livrés, " & F${totalRow} & " aj., " & G${totalRow} & " ann.)"`).style({ fill: "0F172A", fontColor: "E2E8F0", fontSize: 9, horizontalAlignment: "left", verticalAlignment: "center", wrapText: true, border: "thin", borderColor: "0F172A" });
-    ws.cell(`L${totalRow}`).value("Synthèse SLA Black Friday (Cible 80%)").style({ fill: "0F172A", fontColor: "94A3B8", italic: true, fontSize: 9, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A" });
 
     const blob = await wb.outputAsync("blob");
     const url = URL.createObjectURL(blob);
@@ -1006,6 +1042,9 @@ document.addEventListener("DOMContentLoaded", async () => {
           historyBadge.style.background = "#fef3c7";
           historyBadge.style.color = "#92400e";
         }
+      }
+      if (typeof updateNonDeliveredBadge === "function") {
+        updateNonDeliveredBadge();
       }
     });
   }
@@ -1637,17 +1676,33 @@ document.addEventListener("DOMContentLoaded", async () => {
     return candidate;
   }
 
-  async function buildSleekNonDeliveredWorkbook(map, deliveryBoys = []) {
+  async function buildSleekNonDeliveredWorkbook(map, deliveryBoys = [], targetDateStr = null) {
     const riderNames = Object.keys(map || {});
     if (riderNames.length === 0) {
       alert("Aucun colis non livré (ajourné ou annulé) n'a été trouvé.");
       return { success: false };
     }
 
+    // Resolve export date from explicit targetDateStr or unique/dominant date inside map
+    let exportDateIso = parseIsoDateOrNull(targetDateStr);
+    if (!exportDateIso) {
+      const dateCounts = {};
+      riderNames.forEach((n) => {
+        const r = map[n] || {};
+        const rIso = parseIsoDateOrNull(r.dateIso || r.date);
+        if (rIso) dateCounts[rIso] = (dateCounts[rIso] || 0) + 1;
+      });
+      const sortedDates = Object.entries(dateCounts).sort((a, b) => b[1] - a[1]);
+      exportDateIso = sortedDates.length > 0 ? sortedDates[0][0] : toIsoDateStr();
+    }
+
     const normalizeKey = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
     const deliveryByRider = new Map();
+    const deliveryByTournee = new Map();
     (deliveryBoys || []).forEach((b) => {
-      if (b && b.name) deliveryByRider.set(normalizeKey(b.name), b);
+      if (!b) return;
+      if (b.name) deliveryByRider.set(normalizeKey(b.name), b);
+      if (b.tourneeId && b.tourneeId !== "N/A") deliveryByTournee.set(String(b.tourneeId).trim(), b);
     });
 
     const isReturnParcel = (p) => {
@@ -1679,7 +1734,22 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     riderNames.forEach((name) => {
       const r = map[name] || {};
-      const validParcels = (r.parcels || []).filter((p) => p && !isReturnParcel(p));
+      const rTid = r.tourneeId && r.tourneeId !== "N/A" ? String(r.tourneeId).trim() : "";
+      const rIso = parseIsoDateOrNull(r.dateIso || r.date) || exportDateIso;
+
+      let dbMatch = rTid ? deliveryByTournee.get(rTid) : null;
+      if (!dbMatch) {
+        const cand = deliveryByRider.get(normalizeKey(name));
+        if (cand) {
+          const cTid = cand.tourneeId && cand.tourneeId !== "N/A" ? String(cand.tourneeId).trim() : "";
+          if (!rTid || !cTid || rTid === cTid) dbMatch = cand;
+        }
+      }
+
+      const validParcels =
+        r.fromCache && dbMatch && Number(dbMatch.nonLivree) === 0
+          ? []
+          : filterParcelsForDayAndTournee(r.parcels || [], rIso, rTid).filter((p) => p && !isReturnParcel(p));
       totalParcelsCount += validParcels.length;
 
       const ajournesList = [];
@@ -1724,7 +1794,6 @@ document.addEventListener("DOMContentLoaded", async () => {
       const topAjourneMotif = getTopMotif(rAjourneMotifs);
       const topAnnuleMotif = getTopMotif(rAnnuleMotifs);
 
-      const dbMatch = deliveryByRider.get(normalizeKey(name));
       const totalColis =
         dbMatch && Number(dbMatch.totalColis) > 0
           ? Number(dbMatch.totalColis)
@@ -1816,7 +1885,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     const sortedRepartition = Object.values(repartitionCounts).sort((a, b) => b.count - a.count);
     const ajournePct = totalParcelsCount > 0 ? ((totalAjournes / totalParcelsCount) * 100).toFixed(1) : "0.0";
     const annulePct = totalParcelsCount > 0 ? ((totalAnnules / totalParcelsCount) * 100).toFixed(1) : "0.0";
-    const { dayName, dayFull, dateFile } = getDayAndFormattedDateFr();
+    const { dayName, dayFull, dateFile } = getDayAndFormattedDateFr(exportDateIso);
 
     // A) XlsxPopulate Rich Modern Export
     if (typeof XlsxPopulate !== "undefined") {
@@ -2228,23 +2297,75 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
+  function getSingleDayNonDeliveredMap(targetIso, byRider, history, caissierHistory = {}) {
+    const tIso = parseIsoDateOrNull(targetIso);
+    if (!tIso) return {};
+    const rawDayHist = (history && history[tIso]) || {};
+    const caissierDay = (caissierHistory && caissierHistory[tIso]?.deliveryBoys) || [];
+    const normK = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+    const knownTids = new Set(
+      caissierDay.map((b) => b?.tourneeId && String(b.tourneeId).trim()).filter((id) => id && id !== "N/A")
+    );
+    const tidByRiderName = new Map();
+    caissierDay.forEach((b) => {
+      if (b?.name && b?.tourneeId && b.tourneeId !== "N/A") {
+        tidByRiderName.set(normK(b.name), String(b.tourneeId).trim());
+      }
+    });
+
+    const scoped = {};
+    const tryAdd = (k, v, fromHist) => {
+      if (!v || typeof v !== "object") return;
+      const expectedTid = tidByRiderName.get(normK(v.livreur || k)) || null;
+      if (!isNonDeliveredEntryForDate(v, tIso, expectedTid, fromHist, knownTids)) return;
+      const cleanParcels = filterParcelsForDayAndTournee(v.parcels || [], tIso, v.tourneeId || expectedTid);
+      if (Array.isArray(v.parcels) && v.parcels.length > 0 && cleanParcels.length === 0) return;
+      scoped[k] = { ...v, parcels: cleanParcels };
+    };
+    Object.entries(rawDayHist).forEach(([k, v]) => tryAdd(k, v, true));
+    Object.entries(byRider || {}).forEach(([k, v]) => {
+      if (!scoped[k]) tryAdd(k, v, false);
+    });
+    return scoped;
+  }
+
   function updateNonDeliveredBadge() {
     const label = document.getElementById("nonDeliveredCountLabel");
     if (!label) return;
 
-    chrome.storage.local.get({ gofleet_non_delivered_by_rider: {} }, (res) => {
-      const data = res.gofleet_non_delivered_by_rider || {};
-      const riders = Object.keys(data);
-      let totalParcels = 0;
-      riders.forEach((r) => {
-        totalParcels += (data[r]?.parcels || []).length;
-      });
+    chrome.storage.local.get(
+      { gofleet_non_delivered_by_rider: {}, gofleet_non_delivered_history: {}, caissier_history: {} },
+      (res) => {
+        const history = res.gofleet_non_delivered_history || {};
+        const byRider = res.gofleet_non_delivered_by_rider || {};
+        const selectedDate = livreurSelect?.value;
 
-      label.innerHTML = `
-        <i class="fa-solid fa-layer-group" style="color: #0d9488;"></i>
-        <span><strong>${riders.length}</strong> livreur(s) • <strong>${totalParcels}</strong> colis non livré(s)</span>
-      `;
-    });
+        let targetIso =
+          selectedDate && selectedDate !== "CURRENT" ? parseIsoDateOrNull(selectedDate) : null;
+        if (!targetIso) {
+          const histDates = Object.keys(history).sort().reverse();
+          const byRiderDates = Object.values(byRider)
+            .map((v) => parseIsoDateOrNull(v?.dateIso || v?.date))
+            .filter(Boolean)
+            .sort()
+            .reverse();
+          const today = toIsoDateStr();
+          targetIso = histDates[0] || byRiderDates[0] || today;
+        }
+
+        const data = getSingleDayNonDeliveredMap(targetIso, byRider, history, res.caissier_history || {});
+        const riders = Object.keys(data);
+        let totalParcels = 0;
+        riders.forEach((r) => {
+          totalParcels += (data[r]?.parcels || []).length;
+        });
+
+        label.innerHTML = `
+          <i class="fa-solid fa-layer-group" style="color: #0d9488;"></i>
+          <span><strong>${riders.length}</strong> livreur(s) • <strong>${totalParcels}</strong> colis (${targetIso})</span>
+        `;
+      }
+    );
   }
 
   // Update badge on load
@@ -2276,87 +2397,119 @@ document.addEventListener("DOMContentLoaded", async () => {
           </div>
         `;
 
-        // 1. Try to collect live data depending on active tab
+        const selectedDate = livreurSelect?.value || "CURRENT";
         const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
         const activeUrl = (activeTab?.url || "").toLowerCase();
         let caissierResp = null;
+        let caissierErrDate = null;
+        let traitementResp = null;
 
-        if (activeUrl.includes("/caissier/caissier") && !activeUrl.includes("traitementlivreurexcute")) {
-          const isSingleEncaissement = activeUrl.includes("tourneeencaisement");
-          exportNonDeliveredBtn.innerHTML = `
-            <div class="button-content" style="flex-direction: row; align-items: center; justify-content: center; width: 100%; gap: 10px;">
-              <span class="spinner"></span>
-              <span style="font-weight: 600;">${isSingleEncaissement ? "Extraction de la tournée..." : "Extraction de toutes les tournées..."}</span>
-            </div>
-          `;
-          try {
-            const response = await sendTabMessageWithFallback(
-              activeTab.id,
-              { action: "collectAllCaissierRidersParcels" },
-              activeTab?.url
-            );
-            if (response?.status === "ok" && response.data) {
-              caissierResp = response;
-              console.log("Données de tous les livreurs collectées depuis Caissier:", response.data);
-            } else if (response?.status === "error") {
-              console.warn("Avertissement renvoyé par Caissier:", response.message);
+        // If user explicitly chose a historical date in dropdown, export strictly from that date's archive
+        if (selectedDate === "CURRENT") {
+          if (activeUrl.includes("/caissier/caissier") && !activeUrl.includes("traitementlivreurexcute")) {
+            const isSingleEncaissement = activeUrl.includes("tourneeencaisement");
+            exportNonDeliveredBtn.innerHTML = `
+              <div class="button-content" style="flex-direction: row; align-items: center; justify-content: center; width: 100%; gap: 10px;">
+                <span class="spinner"></span>
+                <span style="font-weight: 600;">${isSingleEncaissement ? "Extraction de la tournée..." : "Extraction de toutes les tournées..."}</span>
+              </div>
+            `;
+            try {
+              const response = await sendTabMessageWithFallback(
+                activeTab.id,
+                { action: "collectAllCaissierRidersParcels" },
+                activeTab?.url
+              );
+              if (response?.status === "ok" && response.data) {
+                caissierResp = response;
+                console.log("Données de tous les livreurs collectées depuis Caissier:", response.data);
+              } else if (response?.status === "error") {
+                console.warn("Avertissement renvoyé par Caissier:", response.message);
+                if (response.date) caissierErrDate = parseIsoDateOrNull(response.date);
+              }
+            } catch (e) {
+              console.warn("Could not query Caissier page for riders (fallback to storage):", e);
             }
-          } catch (e) {
-            console.warn("Could not query Caissier page for riders (fallback to storage):", e);
-          }
-        } else if (activeUrl.includes("traitementlivreurexcute")) {
-          exportNonDeliveredBtn.innerHTML = `
-            <div class="button-content" style="flex-direction: row; align-items: center; justify-content: center; width: 100%; gap: 10px;">
-              <span class="spinner"></span>
-              <span style="font-weight: 600;">Extraction des colis de la tournée...</span>
-            </div>
-          `;
-          try {
-            const response = await sendTabMessageWithFallback(
-              activeTab.id,
-              { action: "collectNonDeliveredParcels" },
-              activeTab?.url
-            );
-            if (response?.status === "ok" && response.data) {
-              console.log("Données collectées en direct depuis l'onglet actif:", response.data);
-            } else if (response?.status === "error") {
-              console.warn("Avertissement renvoyé par TraitementLivreur:", response.message);
+          } else if (activeUrl.includes("traitementlivreurexcute")) {
+            exportNonDeliveredBtn.innerHTML = `
+              <div class="button-content" style="flex-direction: row; align-items: center; justify-content: center; width: 100%; gap: 10px;">
+                <span class="spinner"></span>
+                <span style="font-weight: 600;">Extraction des colis de la tournée...</span>
+              </div>
+            `;
+            try {
+              const response = await sendTabMessageWithFallback(
+                activeTab.id,
+                { action: "collectNonDeliveredParcels" },
+                activeTab?.url
+              );
+              if (response?.status === "ok" && response.data) {
+                traitementResp = response;
+                console.log("Données collectées en direct depuis l'onglet actif:", response.data);
+              } else if (response?.status === "error") {
+                console.warn("Avertissement renvoyé par TraitementLivreur:", response.message);
+              }
+            } catch (e) {
+              console.warn("Could not query active tab for live non-delivered parcels (fallback to storage):", e);
             }
-          } catch (e) {
-            console.warn("Could not query active tab for live non-delivered parcels (fallback to storage):", e);
           }
         }
 
         // Rafraîchir le badge du compteur
         updateNonDeliveredBadge();
 
-        // 2. Read all accumulated non-delivered parcels & rider stats from storage (with >24h history fallback)
         const {
           gofleet_non_delivered_by_rider = {},
           gofleet_non_delivered_history = {},
+          caissier_history = {},
           deliveryBoys = [],
-        } = await chrome.storage.local.get([
-          "gofleet_non_delivered_by_rider",
-          "gofleet_non_delivered_history",
-          "deliveryBoys",
-        ]);
+          deliveryBoysDate = "",
+        } = await chrome.storage.local.get({
+          gofleet_non_delivered_by_rider: {},
+          gofleet_non_delivered_history: {},
+          caissier_history: {},
+          deliveryBoys: [],
+          deliveryBoysDate: "",
+        });
 
-        const storedHistoryMap =
-          caissierResp?.date && gofleet_non_delivered_history[caissierResp.date]
-            ? gofleet_non_delivered_history[caissierResp.date]
-            : null;
-        const ridersParcelSource =
-          caissierResp?.data && Object.keys(caissierResp.data).length > 0
-            ? caissierResp.data
-            : storedHistoryMap && Object.keys(storedHistoryMap).length > 0
-              ? storedHistoryMap
-              : gofleet_non_delivered_by_rider;
+        let targetDateIso =
+          selectedDate !== "CURRENT"
+            ? parseIsoDateOrNull(selectedDate)
+            : parseIsoDateOrNull(caissierResp?.date) ||
+              caissierErrDate ||
+              parseIsoDateOrNull(traitementResp?.date || traitementResp?.data?.dateIso || traitementResp?.data?.date);
+
+        if (!targetDateIso) {
+          const histDates = Object.keys(gofleet_non_delivered_history).sort().reverse();
+          targetDateIso = histDates[0] || toIsoDateStr();
+        }
+
+        let ridersParcelSource = {};
+        if (caissierResp?.data && Object.keys(caissierResp.data).length > 0) {
+          ridersParcelSource = caissierResp.data;
+        } else {
+          ridersParcelSource = getSingleDayNonDeliveredMap(
+            targetDateIso,
+            gofleet_non_delivered_by_rider,
+            gofleet_non_delivered_history,
+            caissier_history
+          );
+          if (traitementResp?.data?.livreur) {
+            ridersParcelSource[traitementResp.data.livreur] = traitementResp.data;
+          }
+        }
+
+        const histDeliveryBoys = caissier_history[targetDateIso]?.deliveryBoys || [];
+        const sameDateStoredBoys =
+          parseIsoDateOrNull(deliveryBoysDate) === targetDateIso ? deliveryBoys : [];
         const resolvedDeliveryBoys =
           caissierResp?.deliveryBoys && caissierResp.deliveryBoys.length > 0
             ? caissierResp.deliveryBoys
-            : deliveryBoys;
+            : histDeliveryBoys.length > 0
+              ? histDeliveryBoys
+              : sameDateStoredBoys;
 
-        const res = await buildSleekNonDeliveredWorkbook(ridersParcelSource, resolvedDeliveryBoys);
+        const res = await buildSleekNonDeliveredWorkbook(ridersParcelSource, resolvedDeliveryBoys, targetDateIso);
         if (res && res.success) {
           updateNonDeliveredBadge();
           alert(

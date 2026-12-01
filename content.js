@@ -1372,13 +1372,20 @@ function renderRiderCardHtml(boy) {
   `;
 }
 
+function parseIsoDateOrNull(dateStr = null) {
+  if (!dateStr || typeof dateStr !== "string") return null;
+  const s = dateStr.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(s)) return s.slice(0, 10);
+  const frMatch = s.match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+  if (frMatch) return `${frMatch[3]}-${frMatch[2]}-${frMatch[1]}`;
+  return null;
+}
+
 function toIsoDateStr(dateStr = null) {
+  const explicit = parseIsoDateOrNull(dateStr);
+  if (explicit) return explicit;
   if (dateStr) {
-    if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
-    if (/^\d{2}\/\d{2}\/\d{4}$/.test(dateStr)) {
-      const [d, m, y] = dateStr.split("/");
-      return `${y}-${m}-${d}`;
-    }
     const parsed = new Date(dateStr);
     if (!isNaN(parsed.getTime())) {
       const y = parsed.getFullYear();
@@ -1389,6 +1396,44 @@ function toIsoDateStr(dateStr = null) {
   }
   const today = new Date();
   return `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+}
+
+function filterParcelsForDayAndTournee(parcels, targetIso, targetTourneeId = null) {
+  const tIso = parseIsoDateOrNull(targetIso);
+  const tTid = targetTourneeId && targetTourneeId !== "N/A" ? String(targetTourneeId).trim() : "";
+  return (Array.isArray(parcels) ? parcels : []).filter((p) => {
+    if (!p) return false;
+    const pIso = parseIsoDateOrNull(p.date);
+    if (tIso && pIso && pIso !== tIso) return false;
+    const pTid = p.tourneeId && p.tourneeId !== "N/A" ? String(p.tourneeId).trim() : "";
+    if (tTid && pTid && pTid !== tTid) return false;
+    return true;
+  });
+}
+
+function isNonDeliveredEntryForDate(entry, targetIso, expectedTourneeId = null, fromTargetHist = false, knownTourneeIds = null) {
+  if (!entry || typeof entry !== "object") return false;
+  const tIso = parseIsoDateOrNull(targetIso);
+  if (!tIso) return false;
+
+  const eTid = entry.tourneeId && entry.tourneeId !== "N/A" ? String(entry.tourneeId).trim() : "";
+  const expTid = expectedTourneeId && expectedTourneeId !== "N/A" ? String(expectedTourneeId).trim() : "";
+  if (expTid && eTid && expTid !== eTid) return false;
+
+  const eIso = parseIsoDateOrNull(entry.dateIso) || parseIsoDateOrNull(entry.date);
+  if (eIso && eIso !== tIso) return false;
+
+  const rawParcels = Array.isArray(entry.parcels) ? entry.parcels : [];
+  if (rawParcels.length > 0) {
+    const validForDay = filterParcelsForDayAndTournee(rawParcels, tIso, expTid || eTid);
+    if (validForDay.length === 0) return false;
+  }
+
+  if (eIso === tIso) return true;
+  if (fromTargetHist) return true;
+  if (eTid && expTid && eTid === expTid) return true;
+  if (eTid && knownTourneeIds && knownTourneeIds.has(eTid)) return true;
+  return false;
 }
 
 async function getSavedNonDeliveredForDate(targetDateStr = null) {
@@ -1404,40 +1449,51 @@ async function getSavedNonDeliveredForDate(targetDateStr = null) {
     );
   });
   const historyMap = res.gofleet_non_delivered_history || {};
-  const merged = { ...(historyMap[targetIso] || {}) };
+  const rawDayHist = historyMap[targetIso] || {};
   const byRider = res.gofleet_non_delivered_by_rider || {};
   const caissierDay = (res.caissier_history || {})[targetIso]?.deliveryBoys || [];
 
   const normK = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
-  const knownTourneeIds = new Set(caissierDay.map((b) => b?.tourneeId && String(b.tourneeId)).filter(Boolean));
-  const knownNames = new Set(caissierDay.map((b) => b?.name && normK(b.name)).filter(Boolean));
-  const targetTs = new Date(targetIso).getTime();
-
-  Object.entries(byRider).forEach(([k, v]) => {
-    if (!v || merged[k]) return;
-    const rIso = v.dateIso ? toIsoDateStr(v.dateIso) : v.date ? toIsoDateStr(v.date) : null;
-    const sameIso = rIso === targetIso;
-    const sameTournee = v.tourneeId && knownTourneeIds.has(String(v.tourneeId));
-    const adjacentDaySameRider =
-      rIso &&
-      !isNaN(targetTs) &&
-      Math.abs(new Date(rIso).getTime() - targetTs) <= 86400000 &&
-      (knownNames.size === 0 || knownNames.has(normK(v.livreur || k)));
-
-    if (sameIso || sameTournee || adjacentDaySameRider) {
-      merged[k] = v;
+  const knownTourneeIds = new Set(
+    caissierDay.map((b) => b?.tourneeId && String(b.tourneeId).trim()).filter((id) => id && id !== "N/A")
+  );
+  const tourneeByRiderName = new Map();
+  caissierDay.forEach((b) => {
+    if (b?.name && b?.tourneeId && String(b.tourneeId) !== "N/A") {
+      tourneeByRiderName.set(normK(b.name), String(b.tourneeId).trim());
     }
+  });
+
+  const merged = {};
+  const tryAccept = (k, v, fromTargetHist) => {
+    if (!v || typeof v !== "object") return;
+    const expectedTid = tourneeByRiderName.get(normK(v.livreur || k)) || null;
+    if (!isNonDeliveredEntryForDate(v, targetIso, expectedTid, fromTargetHist, knownTourneeIds)) {
+      return;
+    }
+    const cleanParcels = filterParcelsForDayAndTournee(v.parcels || [], targetIso, v.tourneeId || expectedTid);
+    if (Array.isArray(v.parcels) && v.parcels.length > 0 && cleanParcels.length === 0) {
+      return;
+    }
+    merged[k] = { ...v, parcels: cleanParcels };
+  };
+
+  Object.entries(rawDayHist).forEach(([k, v]) => tryAccept(k, v, true));
+  Object.entries(byRider).forEach(([k, v]) => {
+    if (!merged[k]) tryAccept(k, v, false);
   });
   return merged;
 }
 
 async function buildDeliveryExcelWorkbook(customData = null, targetDateStr = null) {
   let deliveryBoys = customData;
-  const targetIso = toIsoDateStr(targetDateStr);
+  let effectiveDateStr = targetDateStr;
+  const targetIso = toIsoDateStr(effectiveDateStr);
   const stored = await new Promise((resolve) => {
     chrome.storage.local.get(
       {
         deliveryBoys: [],
+        deliveryBoysDate: "",
         caissier_history: {},
         gofleet_non_delivered_by_rider: {},
         gofleet_non_delivered_history: {},
@@ -1447,15 +1503,26 @@ async function buildDeliveryExcelWorkbook(customData = null, targetDateStr = nul
   });
   if (!deliveryBoys || !deliveryBoys.length) {
     const histDeliveryBoys = (stored.caissier_history || {})[targetIso]?.deliveryBoys;
-    deliveryBoys =
-      histDeliveryBoys && histDeliveryBoys.length > 0 ? histDeliveryBoys : stored.deliveryBoys || [];
+    if (histDeliveryBoys && histDeliveryBoys.length > 0) {
+      deliveryBoys = histDeliveryBoys;
+    } else if (stored.deliveryBoys && stored.deliveryBoys.length > 0) {
+      const storedDateIso = parseIsoDateOrNull(stored.deliveryBoysDate);
+      if (!effectiveDateStr && storedDateIso) {
+        effectiveDateStr = storedDateIso;
+        deliveryBoys = stored.deliveryBoys;
+      } else if (!storedDateIso || storedDateIso === targetIso) {
+        deliveryBoys = stored.deliveryBoys;
+      } else {
+        deliveryBoys = [];
+      }
+    }
   }
   if (!deliveryBoys || !deliveryBoys.length) {
-    alert("Aucune donnée de livreur disponible pour l'export.");
+    alert(`Aucune donnée de livreur disponible pour l'export (${targetIso}).`);
     return false;
   }
 
-  const { dayName, dateFormatted, dayFull, dateIso } = getDayAndFormattedDateFr(targetDateStr);
+  const { dayName, dateFormatted, dayFull, dateIso } = getDayAndFormattedDateFr(effectiveDateStr);
 
   if (typeof XlsxPopulate === "undefined") {
     downloadQuickExcel(deliveryBoys, dateIso);
@@ -1464,33 +1531,50 @@ async function buildDeliveryExcelWorkbook(customData = null, targetDateStr = nul
 
   const histMap = (stored.gofleet_non_delivered_history || {})[dateIso] || {};
   const byRiderMap = stored.gofleet_non_delivered_by_rider || {};
-  const nonDeliveredMap = { ...byRiderMap, ...histMap };
-
   const normalizeRiderKey = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+  const knownTourneeIds = new Set(
+    deliveryBoys.map((b) => b?.tourneeId && String(b.tourneeId).trim()).filter((id) => id && id !== "N/A")
+  );
+  const tourneeByRiderName = new Map();
+  deliveryBoys.forEach((b) => {
+    if (b?.name && b?.tourneeId && String(b.tourneeId) !== "N/A") {
+      tourneeByRiderName.set(normalizeRiderKey(b.name), String(b.tourneeId).trim());
+    }
+  });
+
   const nonDeliveredByRider = new Map();
   const nonDeliveredByTournee = new Map();
-  Object.entries(nonDeliveredMap).forEach(([k, v]) => {
-    const tagged = histMap[k] === v ? { ...v, __fromDateHistory: true } : v;
-    nonDeliveredByRider.set(normalizeRiderKey(k), tagged);
-    if (v && v.tourneeId) nonDeliveredByTournee.set(String(v.tourneeId), tagged);
-  });
+  const registerEntry = (k, v, fromHist) => {
+    const expectedTid = tourneeByRiderName.get(normalizeRiderKey(v?.livreur || k)) || null;
+    if (!isNonDeliveredEntryForDate(v, dateIso, expectedTid, fromHist, knownTourneeIds)) return;
+    const cleanParcels = filterParcelsForDayAndTournee(v.parcels || [], dateIso, v.tourneeId || expectedTid);
+    if (Array.isArray(v.parcels) && v.parcels.length > 0 && cleanParcels.length === 0) return;
+    const cleanEntry = { ...v, parcels: cleanParcels, __fromDateHistory: fromHist };
+    const rKey = normalizeRiderKey(v.livreur || k);
+    if (!nonDeliveredByRider.has(rKey) || fromHist) nonDeliveredByRider.set(rKey, cleanEntry);
+    if (v.tourneeId && v.tourneeId !== "N/A" && (!nonDeliveredByTournee.has(String(v.tourneeId)) || fromHist)) {
+      nonDeliveredByTournee.set(String(v.tourneeId), cleanEntry);
+    }
+  };
+  Object.entries(byRiderMap).forEach(([k, v]) => registerEntry(k, v, false));
+  Object.entries(histMap).forEach(([k, v]) => registerEntry(k, v, true));
 
   const wb = await XlsxPopulate.fromBlankAsync();
   const ws = wb.sheet(0);
   ws.name(`SYNTHESE_${dateIso}`);
   ws.gridLinesVisible(true);
 
-  const colWidths = { A: 6, B: 22, C: 28, D: 15, E: 15, F: 15, G: 18, H: 19, I: 21, J: 20, K: 50, L: 74 };
+  const colWidths = { A: 6, B: 22, C: 28, D: 15, E: 15, F: 15, G: 18, H: 19, I: 21, J: 24 };
   for (const [col, w] of Object.entries(colWidths)) {
     ws.column(col).width(w);
   }
 
   ws.row(1).height(38);
-  ws.range("A1:L1").merged(true).value("MARJANE MALL • SUIVI QUOTIDIEN DE LIVRAISON & CONTRÔLE DE CAISSE")
+  ws.range("A1:J1").merged(true).value("MARJANE MALL • SUIVI QUOTIDIEN DE LIVRAISON & CONTRÔLE DE CAISSE")
     .style({ fill: "0F172A", fontColor: "FFFFFF", bold: true, fontSize: 14, fontFamily: "Segoe UI", horizontalAlignment: "center", verticalAlignment: "center" });
 
   ws.row(2).height(20);
-  ws.range("A2:L2").merged(true).value(
+  ws.range("A2:J2").merged(true).value(
     `📅 Jour d'activité : ${dayFull} | 🛵 ${deliveryBoys.length} livreur(s) actif(s) | Export mis à jour automatiquement via GoFleet Enhancer`
   ).style({ fill: "1E293B", fontColor: "94A3B8", italic: true, fontSize: 9.5, fontFamily: "Segoe UI", horizontalAlignment: "center", verticalAlignment: "center" });
 
@@ -1533,7 +1617,7 @@ async function buildDeliveryExcelWorkbook(customData = null, targetDateStr = nul
   styleCard("E", "F", "✅ TOTAL COLIS LIVRÉS", "ECFDF5", "065F46", `SUM(E${startRow}:E${endRow})`, "059669", "A7F3D0", false, false, false);
   styleCard("G", "G", "⏸️ COLIS AJOURNÉ", "FFFBEB", "B45309", `SUM(F${startRow}:F${endRow})`, "D97706", "FDE68A", false, false, false);
   styleCard("H", "H", "❌ COLIS ANNULÉ", "FFF1F2", "9F1239", `SUM(G${startRow}:G${endRow})`, "E11D48", "FECDD3", false, false, false);
-  styleCard("I", "L", "🎯 TAUX LIVRAISON GLOBAL", "EFF6FF", "1E40AF", "IF(C5>0, E5/C5, 0)", "2563EB", "2563EB", true, false, true);
+  styleCard("I", "J", "🎯 TAUX LIVRAISON GLOBAL", "EFF6FF", "1E40AF", "IF(C5>0, E5/C5, 0)", "2563EB", "2563EB", true, false, true);
 
   ws.row(7).height(10);
   ws.row(8).height(28);
@@ -1548,8 +1632,6 @@ async function buildDeliveryExcelWorkbook(customData = null, targetDateStr = nul
     { col: "H", text: "Retours Récupérés" },
     { col: "I", text: "Retours Non Récupérés" },
     { col: "J", text: "Taux de Livraison (%)" },
-    { col: "K", text: "Analyse des Écarts" },
-    { col: "L", text: "Commentaire (Défense SLA 80%)" },
   ];
   headers.forEach((h) => {
     ws.cell(h.col + "8").value(h.text).style({
@@ -1571,42 +1653,30 @@ async function buildDeliveryExcelWorkbook(customData = null, targetDateStr = nul
     );
   };
 
-  const preparedRows = deliveryBoys.map((entry) => {
+  deliveryBoys.forEach((entry, index) => {
+    const r = startRow + index;
+    const bg = (index % 2 === 0) ? "FFFFFF" : "F8FAFC";
     const totalC = Number(entry.totalColis) || 0;
     const livC = Number(entry.livree) || 0;
     const nonLivC = Number(entry.nonLivree) || 0;
     const retRec = Number(entry.retourRecupere) || 0;
     const retNonRec = Number(entry.retourNonRecupere) || 0;
-    const rate = totalC > 0 ? livC / totalC : 0;
 
-    const cachedND =
+    const rawCached =
       (entry.tourneeId && nonDeliveredByTournee.get(String(entry.tourneeId))) ||
       nonDeliveredByRider.get(normalizeRiderKey(entry.name));
-    const cachedIso = cachedND?.dateIso
-      ? toIsoDateStr(cachedND.dateIso)
-      : cachedND?.date
-        ? toIsoDateStr(cachedND.date)
+    const cachedND =
+      rawCached &&
+      isNonDeliveredEntryForDate(rawCached, dateIso, entry.tourneeId, !!rawCached.__fromDateHistory, knownTourneeIds)
+        ? rawCached
         : null;
-    const isAdjacentDay =
-      cachedIso &&
-      Math.abs(new Date(cachedIso).getTime() - new Date(dateIso).getTime()) <= 86400000;
-    const sameTournee =
-      entry.tourneeId && cachedND?.tourneeId && String(entry.tourneeId) === String(cachedND.tourneeId);
-    const sameDateCached =
-      !!cachedND &&
-      (!!cachedND.__fromDateHistory ||
-        sameTournee ||
-        !cachedND.date ||
-        cachedND.date === dateFormatted ||
-        cachedND.date === dateIso ||
-        cachedIso === dateIso ||
-        isAdjacentDay);
 
-    let ajourneC = typeof entry.ajourne === "number" ? entry.ajourne : null;
-    let annuleC = typeof entry.annule === "number" ? entry.annule : null;
-    const validCachedParcels = sameDateCached && Array.isArray(cachedND.parcels)
-      ? cachedND.parcels.filter(isValidParcelItem)
-      : [];
+    let ajourneC = nonLivC === 0 ? 0 : typeof entry.ajourne === "number" ? entry.ajourne : null;
+    let annuleC = nonLivC === 0 ? 0 : typeof entry.annule === "number" ? entry.annule : null;
+    const validCachedParcels =
+      nonLivC > 0 && cachedND && Array.isArray(cachedND.parcels)
+        ? filterParcelsForDayAndTournee(cachedND.parcels, dateIso, entry.tourneeId).filter(isValidParcelItem)
+        : [];
 
     if (validCachedParcels.length > 0) {
       let aCnt = 0;
@@ -1621,41 +1691,7 @@ async function buildDeliveryExcelWorkbook(customData = null, targetDateStr = nul
     if (ajourneC === null) ajourneC = 0;
     if (annuleC === null) annuleC = 0;
 
-    const slaInfo = buildRiderSlaDefenseComment({
-      totalC,
-      livC,
-      ajourneC,
-      annuleC,
-      retNonRec,
-      parcels: validCachedParcels,
-      focusCat: "all",
-    });
-
-    return {
-      entry, totalC, livC, nonLivC, retRec, retNonRec, rate, ajourneC, annuleC, validCachedParcels,
-      analyseTxt: slaInfo.analyse,
-      commentTxt: slaInfo.comment,
-    };
-  });
-
-  const aiCommentsMap = await fetchAiRiderSlaComments(
-    preparedRows.map((p) => ({
-      livreur: p.entry.name,
-      total: p.totalC,
-      livres: p.livC,
-      ajournes: p.ajourneC,
-      annules: p.annuleC,
-      motifs: p.validCachedParcels.map((x) => ({ statut: x.statut, motif: x.raisonAnnulation || "" })),
-    }))
-  );
-
-  preparedRows.forEach((item, index) => {
-    const r = startRow + index;
-    const bg = (index % 2 === 0) ? "FFFFFF" : "F8FAFC";
-    const { entry, totalC, livC, retRec, retNonRec, rate, ajourneC, annuleC, analyseTxt, commentTxt } = item;
-    const aiText = aiCommentsMap[entry.name] || aiCommentsMap[normalizeRiderKey(entry.name)];
-    const finalComment = aiText && String(aiText).trim() ? String(aiText).trim() : commentTxt;
-
+    ws.row(r).height(24);
     ws.cell("A" + r).value(index + 1).style({ fill: bg, fontColor: "64748B", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
     ws.cell("B" + r).value(dayFull).style({ fill: bg, fontColor: "475569", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
     ws.cell("C" + r).value(entry.name).style({ fill: bg, fontColor: "1E293B", bold: true, horizontalAlignment: "left", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
@@ -1666,12 +1702,6 @@ async function buildDeliveryExcelWorkbook(customData = null, targetDateStr = nul
     ws.cell("H" + r).value(retRec).style({ fill: bg, fontColor: "0D9488", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
     ws.cell("I" + r).value(retNonRec).style({ fill: bg, fontColor: "64748B", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
     ws.cell("J" + r).formula(`IF(D${r}>0, E${r}/D${r}, 0)`).style({ fill: bg, fontColor: "2563EB", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "0.0%" });
-
-    const analysisColor = totalC === 0 ? "64748B" : rate >= 0.9 ? "065F46" : rate >= 0.8 ? "92400E" : "9F1239";
-    ws.cell("K" + r).value(analyseTxt).style({ fill: bg, fontColor: "334155", fontSize: 9, horizontalAlignment: "left", verticalAlignment: "center", wrapText: true, border: "thin", borderColor: "E2E8F0" });
-    ws.cell("L" + r).value(finalComment).style({ fill: bg, fontColor: analysisColor, fontSize: 9, bold: rate < 0.8, horizontalAlignment: "left", verticalAlignment: "center", wrapText: true, border: "thin", borderColor: "E2E8F0" });
-    const neededLines = Math.max(Math.ceil(analyseTxt.length / 44), Math.ceil(finalComment.length / 66));
-    ws.row(r).height(Math.max(36, neededLines * 15 + 10));
   });
 
   const totalRow = endRow + 1;
@@ -1685,8 +1715,6 @@ async function buildDeliveryExcelWorkbook(customData = null, targetDateStr = nul
   ws.cell(`H${totalRow}`).formula(`SUM(H${startRow}:H${endRow})`).style({ fill: "0F172A", fontColor: "2DD4BF", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A", numberFormat: "#,##0" });
   ws.cell(`I${totalRow}`).formula(`SUM(I${startRow}:I${endRow})`).style({ fill: "0F172A", fontColor: "CBD5E1", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A", numberFormat: "#,##0" });
   ws.cell(`J${totalRow}`).formula(`IF(D${totalRow}>0, E${totalRow}/D${totalRow}, 0)`).style({ fill: "0F172A", fontColor: "60A5FA", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A", numberFormat: "0.0%" });
-  ws.cell(`K${totalRow}`).formula(`"Taux global : " & TEXT(J${totalRow},"0.0%") & " (" & E${totalRow} & "/" & D${totalRow} & " livrés, " & F${totalRow} & " aj., " & G${totalRow} & " ann.)"`).style({ fill: "0F172A", fontColor: "E2E8F0", fontSize: 9, horizontalAlignment: "left", verticalAlignment: "center", wrapText: true, border: "thin", borderColor: "0F172A" });
-  ws.cell(`L${totalRow}`).value("Synthèse SLA Black Friday (Cible 80%)").style({ fill: "0F172A", fontColor: "94A3B8", italic: true, fontSize: 9, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A" });
 
   const blob = await wb.outputAsync("blob");
   const url = URL.createObjectURL(blob);
@@ -1942,7 +1970,7 @@ function restoreRidersOnPage(saved) {
   mount.appendChild(banner);
   mount.appendChild(cardsWrapper);
 
-  chrome.storage.local.set({ deliveryBoys: saved.deliveryBoys });
+  chrome.storage.local.set({ deliveryBoys: saved.deliveryBoys, deliveryBoysDate: toIsoDateStr(saved.date) });
 
   if (typeof mountCaissierExportButton === "function") {
     mountCaissierExportButton();
@@ -1993,7 +2021,8 @@ var caissierProcessedDate = null;
 function handleCaissierPage() {
   if (!isCaissierPage()) return;
 
-  const dateFilter = getCaissierDateFilter();
+  const rawDateFilter = getCaissierDateFilter();
+  const dateFilter = toIsoDateStr(rawDateFilter);
   const rows = document.querySelectorAll(
     ".js-tournee-info-container:not(#gofleet-restored-card):not(#gofleet-history-cards-wrapper .js-tournee-info-container)"
   );
@@ -2008,7 +2037,7 @@ function handleCaissierPage() {
       mountCaissierExportButton();
     }
 
-    // Auto-archive live riders (preserving previously enriched ajourne/annule counts)
+    // Auto-archive live riders (preserving only strictly matching same-day & same-tournee enriched counts)
     const { deliveryBoys: rawDeliveryBoys, cardsHtml } = parseRidersFromDOM();
     if (rawDeliveryBoys.length > 0) {
       chrome.storage.local.get(
@@ -2016,33 +2045,61 @@ function handleCaissierPage() {
         (res) => {
           const history = res.caissier_history || {};
           const prevBoys = history[dateFilter]?.deliveryBoys || [];
-          const ndMerged = {
-            ...(res.gofleet_non_delivered_by_rider || {}),
-            ...((res.gofleet_non_delivered_history || {})[dateFilter] || {}),
-          };
           const normK = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+          const knownTids = new Set(
+            rawDeliveryBoys.map((b) => b?.tourneeId && String(b.tourneeId).trim()).filter((id) => id && id !== "N/A")
+          );
+          const tidByName = new Map();
+          rawDeliveryBoys.forEach((b) => {
+            if (b?.name && b?.tourneeId && b.tourneeId !== "N/A") {
+              tidByName.set(normK(b.name), String(b.tourneeId).trim());
+            }
+          });
+
           const prevByKey = new Map();
           prevBoys.forEach((b) => {
             if (b?.tourneeId) prevByKey.set(`id:${b.tourneeId}`, b);
             if (b?.name) prevByKey.set(`nm:${normK(b.name)}`, b);
           });
+
           const ndByKey = new Map();
-          Object.values(ndMerged).forEach((v) => {
-            if (v?.tourneeId) ndByKey.set(`id:${v.tourneeId}`, v);
-            if (v?.livreur) ndByKey.set(`nm:${normK(v.livreur)}`, v);
-          });
+          const addNdIfValid = (v, fromHist) => {
+            if (!v || typeof v !== "object") return;
+            const expTid = tidByName.get(normK(v.livreur)) || null;
+            if (!isNonDeliveredEntryForDate(v, dateFilter, expTid, fromHist, knownTids)) return;
+            const cleanParcels = filterParcelsForDayAndTournee(v.parcels || [], dateFilter, v.tourneeId || expTid);
+            if (Array.isArray(v.parcels) && v.parcels.length > 0 && cleanParcels.length === 0) return;
+            const clean = { ...v, parcels: cleanParcels };
+            if (v.tourneeId && v.tourneeId !== "N/A" && (!ndByKey.has(`id:${v.tourneeId}`) || fromHist)) {
+              ndByKey.set(`id:${v.tourneeId}`, clean);
+            }
+            if (v.livreur && (!ndByKey.has(`nm:${normK(v.livreur)}`) || fromHist)) {
+              ndByKey.set(`nm:${normK(v.livreur)}`, clean);
+            }
+          };
+          Object.values(res.gofleet_non_delivered_by_rider || {}).forEach((v) => addNdIfValid(v, false));
+          Object.values((res.gofleet_non_delivered_history || {})[dateFilter] || {}).forEach((v) => addNdIfValid(v, true));
 
           const deliveryBoys = rawDeliveryBoys.map((boy) => {
-            const prev = (boy.tourneeId && prevByKey.get(`id:${boy.tourneeId}`)) || prevByKey.get(`nm:${normK(boy.name)}`);
-            const ndMatch = (boy.tourneeId && ndByKey.get(`id:${boy.tourneeId}`)) || ndByKey.get(`nm:${normK(boy.name)}`);
-            let ajourne = prev?.ajourne;
-            let annule = prev?.annule;
-            if (
-              ndMatch &&
-              Array.isArray(ndMatch.parcels) &&
-              ndMatch.parcels.length > 0 &&
-              (typeof ajourne !== "number" || typeof annule !== "number" || (ajourne === 0 && annule === 0))
-            ) {
+            if (Number(boy.nonLivree) === 0) {
+              return { ...boy, ajourne: 0, annule: 0 };
+            }
+            const candPrev = (boy.tourneeId && prevByKey.get(`id:${boy.tourneeId}`)) || prevByKey.get(`nm:${normK(boy.name)}`);
+            const prevSameTournee =
+              candPrev &&
+              (!boy.tourneeId || !candPrev.tourneeId || String(boy.tourneeId) === String(candPrev.tourneeId))
+                ? candPrev
+                : null;
+            const candNd = (boy.tourneeId && ndByKey.get(`id:${boy.tourneeId}`)) || ndByKey.get(`nm:${normK(boy.name)}`);
+            const ndMatch =
+              candNd &&
+              (!boy.tourneeId || !candNd.tourneeId || candNd.tourneeId === "N/A" || String(boy.tourneeId) === String(candNd.tourneeId))
+                ? candNd
+                : null;
+
+            let ajourne = prevSameTournee?.ajourne;
+            let annule = prevSameTournee?.annule;
+            if (ndMatch && Array.isArray(ndMatch.parcels) && ndMatch.parcels.length > 0) {
               let a = 0;
               let c = 0;
               ndMatch.parcels.forEach((p) => {
@@ -2065,7 +2122,7 @@ function handleCaissierPage() {
             deliveryBoys,
             cardsHtml,
           };
-          chrome.storage.local.set({ caissier_history: history, deliveryBoys }, () => {
+          chrome.storage.local.set({ caissier_history: history, deliveryBoys, deliveryBoysDate: dateFilter }, () => {
             console.log(
               `[GoFleet Enhancer] Sauvegarde automatique : ${deliveryBoys.length} livreurs pour le ${dateFilter}`
             );
@@ -2081,7 +2138,7 @@ function handleCaissierPage() {
     // 0 riders returned by server -> Check history for this date!
     chrome.storage.local.get({ caissier_history: {} }, (res) => {
       const history = res.caissier_history || {};
-      const saved = history[dateFilter];
+      const saved = history[dateFilter] || history[rawDateFilter];
       if (saved && saved.deliveryBoys && saved.deliveryBoys.length > 0) {
         console.log(
           `[GoFleet Enhancer] Restauration de ${saved.deliveryBoys.length} livreurs pour le ${dateFilter}`
@@ -2147,8 +2204,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         });
 
         const currentDate = isCaissierPage()
-          ? getCaissierDateFilter()
-          : new Date().toISOString().split("T")[0];
+          ? toIsoDateStr(getCaissierDateFilter())
+          : toIsoDateStr();
 
         if (deliveryBoys.length === 0) {
           // Fallback to history for current selected date
@@ -2156,32 +2213,41 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           const history = result.caissier_history || {};
           const saved = history[currentDate];
           if (saved && saved.deliveryBoys && saved.deliveryBoys.length > 0) {
-            // Enrich restored boys with saved non-delivered history if missing or zeroed
+            // Enrich restored boys strictly with same-day & same-tournee non-delivered history
             const savedND = await getSavedNonDeliveredForDate(currentDate);
             const normK = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
             const ndByT = new Map();
             const ndByN = new Map();
             Object.entries(savedND || {}).forEach(([k, rData]) => {
               if (!rData) return;
-              if (rData.tourneeId) ndByT.set(String(rData.tourneeId), rData);
+              if (rData.tourneeId && rData.tourneeId !== "N/A") ndByT.set(String(rData.tourneeId), rData);
               ndByN.set(normK(rData.livreur || k), rData);
             });
             const enrichedSaved = saved.deliveryBoys.map((boy) => {
-              const m = (boy.tourneeId && ndByT.get(String(boy.tourneeId))) || ndByN.get(normK(boy.name));
-              if (m && Array.isArray(m.parcels) && m.parcels.length > 0) {
-                let ajourne = 0;
-                let annule = 0;
-                m.parcels.forEach((p) => {
-                  if (classifyParcelAjournAnnule(p) === "annule") annule++;
-                  else ajourne++;
-                });
-                return { ...boy, ajourne, annule };
+              if (Number(boy.nonLivree) === 0) return { ...boy, ajourne: 0, annule: 0 };
+              const cand = (boy.tourneeId && ndByT.get(String(boy.tourneeId))) || ndByN.get(normK(boy.name));
+              const m =
+                cand &&
+                (!boy.tourneeId || !cand.tourneeId || cand.tourneeId === "N/A" || String(boy.tourneeId) === String(cand.tourneeId))
+                  ? cand
+                  : null;
+              if (m) {
+                const validP = filterParcelsForDayAndTournee(m.parcels || [], currentDate, boy.tourneeId);
+                if (validP.length > 0) {
+                  let ajourne = 0;
+                  let annule = 0;
+                  validP.forEach((p) => {
+                    if (classifyParcelAjournAnnule(p) === "annule") annule++;
+                    else ajourne++;
+                  });
+                  return { ...boy, ajourne, annule };
+                }
               }
               return boy;
             });
             history[currentDate].deliveryBoys = enrichedSaved;
             await new Promise((res) =>
-              chrome.storage.local.set({ deliveryBoys: enrichedSaved, caissier_history: history }, res)
+              chrome.storage.local.set({ deliveryBoys: enrichedSaved, deliveryBoysDate: currentDate, caissier_history: history }, res)
             );
             sendResponse({
               status: "ok",
@@ -2199,7 +2265,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           return;
         }
 
-        // Enrich each rider with Ajourné & Annulé counts from TraitementLivreurExcute (or 24h saved fallback)
+        // Enrich each rider with Ajourné & Annulé counts from TraitementLivreurExcute (strictly same day + tourneeId)
         try {
           let nonDeliveredByRider = {};
           if (isCaissierPage() && typeof fetchAllRidersNonDeliveredParcels === "function") {
@@ -2213,22 +2279,36 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           const byName = new Map();
           Object.entries(nonDeliveredByRider || {}).forEach(([k, rData]) => {
             if (!rData) return;
-            if (rData.tourneeId) byTournee.set(String(rData.tourneeId), rData);
+            if (rData.tourneeId && rData.tourneeId !== "N/A") byTournee.set(String(rData.tourneeId), rData);
             byName.set(normName(rData.livreur || k), rData);
           });
 
           deliveryBoys = deliveryBoys.map((boy) => {
-            const match =
+            if (Number(boy.nonLivree) === 0) {
+              return { ...boy, ajourne: 0, annule: 0 };
+            }
+            const cand =
               (boy.tourneeId && byTournee.get(String(boy.tourneeId))) ||
               byName.get(normName(boy.name));
-            if (match && Array.isArray(match.parcels) && match.parcels.length > 0) {
-              let ajourne = 0;
-              let annule = 0;
-              match.parcels.forEach((p) => {
-                if (classifyParcelAjournAnnule(p) === "annule") annule++;
-                else ajourne++;
-              });
-              return { ...boy, ajourne, annule };
+            const match =
+              cand &&
+              isNonDeliveredEntryForDate(cand, currentDate, boy.tourneeId, true)
+                ? cand
+                : null;
+            if (match) {
+              const validP = filterParcelsForDayAndTournee(match.parcels || [], currentDate, boy.tourneeId);
+              if (validP.length > 0) {
+                let ajourne = 0;
+                let annule = 0;
+                validP.forEach((p) => {
+                  if (classifyParcelAjournAnnule(p) === "annule") annule++;
+                  else ajourne++;
+                });
+                return { ...boy, ajourne, annule };
+              }
+              if (!match.fromCache) {
+                return { ...boy, ajourne: 0, annule: 0 };
+              }
             }
             return boy;
           });
@@ -2236,13 +2316,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           console.warn("[GoFleet Enhancer] Impossible d'enrichir Ajourné/Annulé depuis TraitementLivreur:", enrichErr);
         }
 
-        // Save enriched deliveryBoys + sync into history if today's date
+        // Save enriched deliveryBoys + sync into history for currentDate
         const histRes = await new Promise((res) => chrome.storage.local.get({ caissier_history: {} }, res));
         const history = histRes.caissier_history || {};
         if (history[currentDate]) {
           history[currentDate].deliveryBoys = deliveryBoys;
         }
-        await new Promise((res) => chrome.storage.local.set({ deliveryBoys, caissier_history: history }, res));
+        await new Promise((res) => chrome.storage.local.set({ deliveryBoys, deliveryBoysDate: currentDate, caissier_history: history }, res));
         console.log("Delivery data saved (enriched):", deliveryBoys);
         sendResponse({ status: "ok", deliveryBoys, date: currentDate });
       } catch (err) {
@@ -2366,13 +2446,11 @@ function extractPageTourneeId(root = document) {
   return "N/A";
 }
 
-function extractNonDeliveredParcelsFromDOM(root = document, fallbackLivreurName = null, tourneeId = null) {
+function extractNonDeliveredParcelsFromDOM(root = document, fallbackLivreurName = null, tourneeId = null, targetDateStr = null) {
   const livreurName = fallbackLivreurName || extractPageLivreurName(root);
   const resolvedTourneeId = tourneeId || extractPageTourneeId(root);
-  const today = new Date();
-  const formattedDate = `${String(today.getDate()).padStart(2, "0")}/${String(
-    today.getMonth() + 1
-  ).padStart(2, "0")}/${today.getFullYear()}`;
+  const resolvedIso = parseIsoDateOrNull(targetDateStr) || toIsoDateStr();
+  const formattedDate = getDayAndFormattedDateFr(resolvedIso).dateFormatted;
 
   const cardSelector =
     ".js-colis-data, .js-colis-details-row, [data-colinum], [data-numcolis], .caissier-card";
@@ -2605,51 +2683,83 @@ function extractNonDeliveredParcelsFromDOM(root = document, fallbackLivreurName 
 
 function saveNonDeliveredParcelsToStorage(data) {
   return new Promise((resolve) => {
-    if (!data || !data.livreur) return resolve(false);
-
-    const resolvedDateIso = toIsoDateStr(
-      data.date || (typeof isCaissierPage === "function" && isCaissierPage() ? getCaissierDateFilter() : "")
-    );
+    if (!data || !data.livreur) return resolve({ saved: false });
 
     chrome.storage.local.get(
-      { gofleet_non_delivered_by_rider: {}, gofleet_non_delivered_history: {} },
+      { gofleet_non_delivered_by_rider: {}, gofleet_non_delivered_history: {}, caissier_history: {} },
       (res) => {
         const currentMap = res.gofleet_non_delivered_by_rider || {};
         const historyMap = res.gofleet_non_delivered_history || {};
+        const caissierHistory = res.caissier_history || {};
+
+        const tidStr = data.tourneeId && data.tourneeId !== "N/A" ? String(data.tourneeId).trim() : "";
+        let resolvedDateIso = parseIsoDateOrNull(data.dateIso);
+        if (!resolvedDateIso && typeof isCaissierPage === "function" && isCaissierPage()) {
+          resolvedDateIso = toIsoDateStr(getCaissierDateFilter());
+        }
+        if (!resolvedDateIso && tidStr) {
+          for (const [dKey, hVal] of Object.entries(caissierHistory)) {
+            const boys = hVal?.deliveryBoys || [];
+            if (boys.some((b) => b?.tourneeId && String(b.tourneeId).trim() === tidStr)) {
+              resolvedDateIso = parseIsoDateOrNull(dKey) || resolvedDateIso;
+              break;
+            }
+          }
+        }
+        if (!resolvedDateIso) {
+          resolvedDateIso = toIsoDateStr(data.date);
+        }
+
+        const formattedResolvedDate = getDayAndFormattedDateFr(resolvedDateIso).dateFormatted;
         const dateMap = historyMap[resolvedDateIso] || {};
 
         const mergeEntry = (existingEntry) => {
-          const existing = existingEntry || {
-            livreur: data.livreur,
-            tourneeId: data.tourneeId,
-            date: resolvedDateIso,
-            parcels: [],
-          };
+          const exIso = parseIsoDateOrNull(existingEntry?.dateIso || existingEntry?.date);
+          const exTid = existingEntry?.tourneeId && existingEntry.tourneeId !== "N/A"
+            ? String(existingEntry.tourneeId).trim()
+            : "";
+          const sameContext =
+            existingEntry &&
+            (!exIso || exIso === resolvedDateIso) &&
+            (!tidStr || !exTid || tidStr === exTid);
+
+          const rawIncoming = (data.parcels || []).filter((p) => p && p.colis).map((p) => ({
+            ...p,
+            date: parseIsoDateOrNull(p.date) === resolvedDateIso ? p.date : formattedResolvedDate,
+            tourneeId: (p.tourneeId && p.tourneeId !== "N/A") ? p.tourneeId : (tidStr || "N/A"),
+          }));
+
+          const isFullLiveScrape =
+            rawIncoming.length > 0 || (typeof data.deliveredCount === "number" && data.deliveredCount > 0);
 
           const parcelsMap = new Map();
-          (existing.parcels || []).forEach((p) => {
-            if (p && p.colis) parcelsMap.set(p.colis.toUpperCase(), p);
-          });
+          if (sameContext && !isFullLiveScrape) {
+            filterParcelsForDayAndTournee(existingEntry.parcels || [], resolvedDateIso, tidStr || exTid).forEach((p) => {
+              if (p && p.colis) parcelsMap.set(p.colis.toUpperCase(), p);
+            });
+          }
 
-          (data.parcels || []).forEach((p) => {
-            if (p && p.colis) {
-              const key = p.colis.toUpperCase();
-              parcelsMap.set(key, { ...parcelsMap.get(key), ...p });
-            }
+          rawIncoming.forEach((p) => {
+            const key = p.colis.toUpperCase();
+            parcelsMap.set(key, { ...parcelsMap.get(key), ...p });
           });
 
           const mergedParcels = Array.from(parcelsMap.values());
           const resolvedDelivered =
-            typeof data.deliveredCount === "number" ? data.deliveredCount : existing.deliveredCount;
+            typeof data.deliveredCount === "number"
+              ? data.deliveredCount
+              : sameContext
+                ? existingEntry?.deliveredCount
+                : undefined;
           const resolvedTotal =
             typeof resolvedDelivered === "number"
               ? resolvedDelivered + mergedParcels.length
-              : data.totalCount ?? existing.totalCount;
+              : data.totalCount ?? (sameContext ? existingEntry?.totalCount : undefined);
 
           return {
             livreur: data.livreur,
-            tourneeId: data.tourneeId || existing.tourneeId,
-            date: data.date || existing.date || resolvedDateIso,
+            tourneeId: tidStr || (sameContext ? exTid : "") || "N/A",
+            date: formattedResolvedDate,
             dateIso: resolvedDateIso,
             deliveredCount: resolvedDelivered,
             totalCount: resolvedTotal,
@@ -2658,8 +2768,13 @@ function saveNonDeliveredParcelsToStorage(data) {
           };
         };
 
-        currentMap[data.livreur] = mergeEntry(currentMap[data.livreur]);
-        dateMap[data.livreur] = mergeEntry(dateMap[data.livreur]);
+        const nextForDate = mergeEntry(dateMap[data.livreur]);
+        const exGlobal = currentMap[data.livreur];
+        const exGlobalIso = parseIsoDateOrNull(exGlobal?.dateIso || exGlobal?.date);
+        if (!exGlobalIso || resolvedDateIso >= exGlobalIso) {
+          currentMap[data.livreur] = mergeEntry(exGlobal);
+        }
+        dateMap[data.livreur] = nextForDate;
         historyMap[resolvedDateIso] = dateMap;
 
         chrome.storage.local.set(
@@ -2667,7 +2782,7 @@ function saveNonDeliveredParcelsToStorage(data) {
             gofleet_non_delivered_by_rider: currentMap,
             gofleet_non_delivered_history: historyMap,
           },
-          () => resolve(true)
+          () => resolve({ saved: true, dateIso: resolvedDateIso, entry: nextForDate })
         );
       }
     );
@@ -2765,32 +2880,56 @@ function findRidersOnCaissierPage(root = document) {
 }
 
 // Fetch TraitementLivreurExcute page for every rider on the Caissier page,
-// automatically falling back to extension storage when website links/data expire (>24h).
+// strictly isolating data to activeDateIso + rider.tourneeId (with >24h same-day fallback).
 async function fetchAllRidersNonDeliveredParcels(onProgress) {
   const activeDateIso =
     typeof isCaissierPage === "function" && isCaissierPage()
       ? toIsoDateStr(getCaissierDateFilter())
       : toIsoDateStr();
+  const activeDateFr = getDayAndFormattedDateFr(activeDateIso).dateFormatted;
   const riders = findRidersOnCaissierPage();
   const savedForDate = await getSavedNonDeliveredForDate(activeDateIso);
-  const { gofleet_non_delivered_by_rider = {}, gofleet_non_delivered_history = {} } = await new Promise((res) => {
+  const {
+    gofleet_non_delivered_by_rider = {},
+    gofleet_non_delivered_history = {},
+    caissier_history = {},
+  } = await new Promise((res) => {
     chrome.storage.local.get(
-      { gofleet_non_delivered_by_rider: {}, gofleet_non_delivered_history: {} },
+      { gofleet_non_delivered_by_rider: {}, gofleet_non_delivered_history: {}, caissier_history: {} },
       res
     );
   });
 
   const normalizeRiderKey = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+  const liveBoys = typeof parseRidersFromDOM === "function" ? parseRidersFromDOM().deliveryBoys : [];
+  const caissierDayBoys = liveBoys.length > 0 ? liveBoys : (caissier_history[activeDateIso]?.deliveryBoys || []);
+  const caissierByTournee = new Map();
+  const caissierByName = new Map();
+  caissierDayBoys.forEach((b) => {
+    if (b?.tourneeId && b.tourneeId !== "N/A") caissierByTournee.set(String(b.tourneeId).trim(), b);
+    if (b?.name) caissierByName.set(normalizeRiderKey(b.name), b);
+  });
+
   const findCachedRiderEntry = (rider) => {
-    if (!rider) return null;
-    const tId = rider.tourneeId ? String(rider.tourneeId) : "";
+    if (!rider || !savedForDate || typeof savedForDate !== "object") return null;
+    const tId = rider.tourneeId && rider.tourneeId !== "N/A" ? String(rider.tourneeId).trim() : "";
     const rName = normalizeRiderKey(rider.name);
-    for (const source of [savedForDate, gofleet_non_delivered_by_rider]) {
-      if (!source || typeof source !== "object") continue;
-      for (const [k, v] of Object.entries(source)) {
+    if (tId) {
+      for (const v of Object.values(savedForDate)) {
         if (!v || typeof v !== "object") continue;
-        if (tId && v.tourneeId && String(v.tourneeId) === tId) return v;
-        if (rName && (normalizeRiderKey(k) === rName || normalizeRiderKey(v.livreur) === rName)) return v;
+        if (v.tourneeId && String(v.tourneeId).trim() === tId && isNonDeliveredEntryForDate(v, activeDateIso, tId, true)) {
+          return v;
+        }
+      }
+    }
+    if (rName) {
+      for (const [k, v] of Object.entries(savedForDate)) {
+        if (!v || typeof v !== "object") continue;
+        const vTid = v.tourneeId && v.tourneeId !== "N/A" ? String(v.tourneeId).trim() : "";
+        if (tId && vTid && tId !== vTid) continue;
+        if ((normalizeRiderKey(k) === rName || normalizeRiderKey(v.livreur) === rName) && isNonDeliveredEntryForDate(v, activeDateIso, tId, true)) {
+          return v;
+        }
       }
     }
     return null;
@@ -2802,12 +2941,7 @@ async function fetchAllRidersNonDeliveredParcels(onProgress) {
       Object.defineProperty(cachedRes, "__fromCache", { value: true, enumerable: false });
       return cachedRes;
     }
-    if (Object.keys(gofleet_non_delivered_by_rider).length > 0) {
-      const cachedRes = { ...gofleet_non_delivered_by_rider };
-      Object.defineProperty(cachedRes, "__fromCache", { value: true, enumerable: false });
-      return cachedRes;
-    }
-    throw new Error("Aucune tournée de livreur trouvée sur cette page Caissier (ni dans la mémoire de l'extension).");
+    throw new Error(`Aucune tournée de livreur trouvée pour le ${activeDateIso} (ni dans la mémoire de l'extension).`);
   }
 
   console.log(`[GoFleet] Extraction de ${riders.length} tournée(s) (${activeDateIso})...`, riders);
@@ -2821,6 +2955,10 @@ async function fetchAllRidersNonDeliveredParcels(onProgress) {
       onProgress(i + 1, riders.length, r.name);
     }
 
+    const rTid = r.tourneeId && r.tourneeId !== "N/A" ? String(r.tourneeId).trim() : "";
+    const caissierBoy = (rTid && caissierByTournee.get(rTid)) || caissierByName.get(normalizeRiderKey(r.name)) || null;
+    const caissierNonLiv = caissierBoy && typeof caissierBoy.nonLivree === "number" ? caissierBoy.nonLivree : null;
+
     let fetchedValid = false;
     try {
       const url = `https://tms.marjanemall.ma/Caissier/Caissier/TraitementLivreurExcute?TourneeId=${r.tourneeId}`;
@@ -2831,16 +2969,21 @@ async function fetchAllRidersNonDeliveredParcels(onProgress) {
         const doc = new DOMParser().parseFromString(html, "text/html");
         const isLoginHtml = !!doc.querySelector("form[action*='Login' i], input[type='password']");
         if (!isLoginHtml) {
-          const extracted = extractNonDeliveredParcelsFromDOM(doc, r.name, r.tourneeId);
+          const extracted = extractNonDeliveredParcelsFromDOM(doc, r.name, r.tourneeId, activeDateIso);
           const cachedPrecheck = findCachedRiderEntry(r);
           const extractedCount = (extracted.parcels || []).length;
           const cachedCount = (cachedPrecheck?.parcels || []).length;
+
+          // Live Caissier saying nonLivree === 0 means 0 failed parcels exist on this tournee
+          const caissierConfirmsZero = caissierNonLiv === 0 && extractedCount === 0;
           const hasLiveContent =
             extractedCount > 0 ||
+            caissierConfirmsZero ||
             (cachedCount === 0 &&
               ((typeof extracted.totalCount === "number" && extracted.totalCount > 0) ||
                 (typeof extracted.deliveredCount === "number" && extracted.deliveredCount > 0))) ||
             (cachedCount > 0 &&
+              (caissierNonLiv === null || caissierNonLiv === 0) &&
               typeof extracted.deliveredCount === "number" &&
               typeof cachedPrecheck?.totalCount === "number" &&
               extracted.deliveredCount >= cachedPrecheck.totalCount);
@@ -2848,12 +2991,26 @@ async function fetchAllRidersNonDeliveredParcels(onProgress) {
           if (hasLiveContent) {
             const resolvedName =
               extracted.livreur && extracted.livreur !== "Livreur_Inconnu" ? extracted.livreur : r.name;
+            const resolvedDelivered =
+              extracted.deliveredCount > 0
+                ? extracted.deliveredCount
+                : caissierBoy
+                  ? Number(caissierBoy.livree) || 0
+                  : 0;
+            const resolvedTotal =
+              extracted.totalCount > 0
+                ? extracted.totalCount
+                : caissierBoy
+                  ? Number(caissierBoy.totalColis) || resolvedDelivered + extractedCount
+                  : resolvedDelivered + extractedCount;
             results[resolvedName] = {
               ...extracted,
               livreur: resolvedName,
               tourneeId: r.tourneeId,
-              date: activeDateIso,
+              date: activeDateFr,
               dateIso: activeDateIso,
+              deliveredCount: resolvedDelivered,
+              totalCount: resolvedTotal,
             };
             fetchedValid = true;
           }
@@ -2865,39 +3022,60 @@ async function fetchAllRidersNonDeliveredParcels(onProgress) {
       console.error(`[GoFleet] Erreur extraction livreur ${r.name} (${r.tourneeId}):`, err);
     }
 
-    // Website removes parcel links/tables after 24h -> fallback to saved extension storage
+    // Website removes parcel links/tables after 24h -> fallback ONLY to same-day + same-tournee cache
     if (!fetchedValid) {
-      const cached = findCachedRiderEntry(r);
+      const cached = caissierNonLiv === 0 ? null : findCachedRiderEntry(r);
       if (cached) {
         const resolvedName = cached.livreur || r.name;
+        const cachedTid = cached.tourneeId && cached.tourneeId !== "N/A" ? String(cached.tourneeId) : r.tourneeId;
         results[resolvedName] = {
           ...cached,
           livreur: resolvedName,
-          tourneeId: r.tourneeId || cached.tourneeId,
-          date: cached.date || activeDateIso,
-          dateIso: cached.dateIso || activeDateIso,
+          tourneeId: cachedTid,
+          date: cached.date || activeDateFr,
+          dateIso: parseIsoDateOrNull(cached.dateIso || cached.date) || activeDateIso,
           fromCache: true,
         };
         usedCacheCount++;
         console.log(`[GoFleet] Fallback mémoire extension pour ${resolvedName} (${activeDateIso}).`);
+      } else if (caissierNonLiv === 0) {
+        results[r.name] = {
+          livreur: r.name,
+          tourneeId: r.tourneeId,
+          date: activeDateFr,
+          dateIso: activeDateIso,
+          deliveredCount: Number(caissierBoy.livree) || 0,
+          totalCount: Number(caissierBoy.totalColis) || 0,
+          parcels: [],
+        };
       }
     }
   }
 
-  // Merge non-empty entries into storage without wiping existing archived parcels after >24h
+  // Merge safely without wiping archived parcels on >24h empty HTML and without mixing dates
   const nextCurrentMap = { ...gofleet_non_delivered_by_rider };
-  const nextDateMap = { ...(gofleet_non_delivered_history[activeDateIso] || {}) };
+  const rawPrevDateMap = gofleet_non_delivered_history[activeDateIso] || {};
+  const nextDateMap = {};
+  Object.entries(rawPrevDateMap).forEach(([k, v]) => {
+    if (isNonDeliveredEntryForDate(v, activeDateIso, null, true)) {
+      nextDateMap[k] = v;
+    }
+  });
 
   Object.entries(results).forEach(([riderName, entry]) => {
     const existingGlobal = nextCurrentMap[riderName];
+    const existingGlobalIso = parseIsoDateOrNull(existingGlobal?.dateIso || existingGlobal?.date);
     const existingDate = nextDateMap[riderName];
     const entryCount = (entry?.parcels || []).length;
+    const confirmedLiveUpdate = !entry.fromCache && (entryCount > 0 || (entry.deliveredCount || 0) > 0 || (entry.totalCount || 0) > 0);
 
-    if (entryCount > 0 || !existingGlobal || (existingGlobal.parcels || []).length === 0) {
-      nextCurrentMap[riderName] = entry;
-    }
-    if (entryCount > 0 || !existingDate || (existingDate.parcels || []).length === 0) {
+    if (confirmedLiveUpdate || !existingDate || (existingDate.parcels || []).length === 0) {
       nextDateMap[riderName] = entry;
+    }
+    if (!existingGlobalIso || activeDateIso >= existingGlobalIso) {
+      if (confirmedLiveUpdate || !existingGlobal || (existingGlobal.parcels || []).length === 0) {
+        nextCurrentMap[riderName] = entry;
+      }
     }
   });
 
@@ -2954,17 +3132,33 @@ function getDayAndFormattedDateFr(dateStr = null) {
 }
 
 // Build and download the Excel workbook with one sheet per rider and analytics dashboard (Ajourné vs Annulé separated, no CRBT, no returns)
-async function buildAndDownloadNonDeliveredWorkbook(map, deliveryBoys = []) {
+async function buildAndDownloadNonDeliveredWorkbook(map, deliveryBoys = [], targetDateStr = null) {
   const riderNames = Object.keys(map || {});
   if (riderNames.length === 0) {
     alert("Aucun colis non livré (ajourné ou annulé) trouvé.");
     return false;
   }
 
+  // Resolve export date from explicit targetDateStr or unique/dominant date in map
+  let exportDateIso = parseIsoDateOrNull(targetDateStr);
+  if (!exportDateIso) {
+    const dateCounts = {};
+    riderNames.forEach((n) => {
+      const r = map[n] || {};
+      const rIso = parseIsoDateOrNull(r.dateIso || r.date);
+      if (rIso) dateCounts[rIso] = (dateCounts[rIso] || 0) + 1;
+    });
+    const sortedDates = Object.entries(dateCounts).sort((a, b) => b[1] - a[1]);
+    exportDateIso = sortedDates.length > 0 ? sortedDates[0][0] : toIsoDateStr();
+  }
+
   const normalizeKey = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
   const deliveryByRider = new Map();
+  const deliveryByTournee = new Map();
   (deliveryBoys || []).forEach((b) => {
-    if (b && b.name) deliveryByRider.set(normalizeKey(b.name), b);
+    if (!b) return;
+    if (b.name) deliveryByRider.set(normalizeKey(b.name), b);
+    if (b.tourneeId && b.tourneeId !== "N/A") deliveryByTournee.set(String(b.tourneeId).trim(), b);
   });
 
   const isReturnParcel = (p) => {
@@ -2996,7 +3190,22 @@ async function buildAndDownloadNonDeliveredWorkbook(map, deliveryBoys = []) {
 
   riderNames.forEach((name) => {
     const r = map[name] || {};
-    const validParcels = (r.parcels || []).filter((p) => p && !isReturnParcel(p));
+    const rTid = r.tourneeId && r.tourneeId !== "N/A" ? String(r.tourneeId).trim() : "";
+    const rIso = parseIsoDateOrNull(r.dateIso || r.date) || exportDateIso;
+
+    let dbMatch = rTid ? deliveryByTournee.get(rTid) : null;
+    if (!dbMatch) {
+      const cand = deliveryByRider.get(normalizeKey(name));
+      if (cand) {
+        const cTid = cand.tourneeId && cand.tourneeId !== "N/A" ? String(cand.tourneeId).trim() : "";
+        if (!rTid || !cTid || rTid === cTid) dbMatch = cand;
+      }
+    }
+
+    const validParcels =
+      r.fromCache && dbMatch && Number(dbMatch.nonLivree) === 0
+        ? []
+        : filterParcelsForDayAndTournee(r.parcels || [], rIso, rTid).filter((p) => p && !isReturnParcel(p));
     totalParcelsCount += validParcels.length;
 
     const ajournesList = [];
@@ -3041,7 +3250,6 @@ async function buildAndDownloadNonDeliveredWorkbook(map, deliveryBoys = []) {
     const topAjourneMotif = getTopMotif(rAjourneMotifs);
     const topAnnuleMotif = getTopMotif(rAnnuleMotifs);
 
-    const dbMatch = deliveryByRider.get(normalizeKey(name));
     const totalColis =
       dbMatch && Number(dbMatch.totalColis) > 0
         ? Number(dbMatch.totalColis)
@@ -3133,7 +3341,7 @@ async function buildAndDownloadNonDeliveredWorkbook(map, deliveryBoys = []) {
   const sortedRepartition = Object.values(repartitionCounts).sort((a, b) => b.count - a.count);
   const ajournePct = totalParcelsCount > 0 ? ((totalAjournes / totalParcelsCount) * 100).toFixed(1) : "0.0";
   const annulePct = totalParcelsCount > 0 ? ((totalAnnules / totalParcelsCount) * 100).toFixed(1) : "0.0";
-  const { dayName, dayFull, dateFile } = getDayAndFormattedDateFr();
+  const { dayName, dayFull, dateFile } = getDayAndFormattedDateFr(exportDateIso);
 
   // A) XlsxPopulate Rich Modern Export
   if (typeof XlsxPopulate !== "undefined") {
@@ -3568,14 +3776,26 @@ async function buildAndDownloadNonDeliveredWorkbook(map, deliveryBoys = []) {
 // Single-page direct export for TraitementLivreurExcute
 function exportNonDeliveredExcelFromPage() {
   const liveData = extractNonDeliveredParcelsFromDOM();
-  saveNonDeliveredParcelsToStorage(liveData).then(() => {
-    chrome.storage.local.get({ gofleet_non_delivered_by_rider: {}, deliveryBoys: [] }, (res) => {
-      const map = res.gofleet_non_delivered_by_rider || {};
-      if (!map[liveData.livreur] && liveData.parcels.length > 0) {
-        map[liveData.livreur] = liveData;
-      }
-      buildAndDownloadNonDeliveredWorkbook(map, res.deliveryBoys || []);
-    });
+  saveNonDeliveredParcelsToStorage(liveData).then(async (saveRes) => {
+    const targetIso = saveRes?.dateIso || toIsoDateStr(liveData.date);
+    const sameDayMap = await getSavedNonDeliveredForDate(targetIso);
+    const entryToExport = saveRes?.entry || liveData;
+    if (entryToExport && (entryToExport.parcels || []).length > 0) {
+      sameDayMap[entryToExport.livreur] = entryToExport;
+    } else if (entryToExport && sameDayMap[entryToExport.livreur]) {
+      sameDayMap[entryToExport.livreur] = entryToExport;
+    }
+    const res = await new Promise((r) =>
+      chrome.storage.local.get({ caissier_history: {}, deliveryBoys: [], deliveryBoysDate: "" }, r)
+    );
+    const histBoys = (res.caissier_history || {})[targetIso]?.deliveryBoys || [];
+    const fallbackBoys =
+      parseIsoDateOrNull(res.deliveryBoysDate) === targetIso ? res.deliveryBoys || [] : [];
+    buildAndDownloadNonDeliveredWorkbook(
+      sameDayMap,
+      histBoys.length > 0 ? histBoys : fallbackBoys,
+      targetIso
+    );
   });
 }
 
@@ -3619,18 +3839,20 @@ async function exportAllCaissierRidersExcel() {
         ? toIsoDateStr(getCaissierDateFilter())
         : toIsoDateStr();
     const liveDeliveryBoys = typeof parseRidersFromDOM === "function" ? parseRidersFromDOM().deliveryBoys : [];
-    const { deliveryBoys: storedDeliveryBoys = [], caissier_history = {} } = await new Promise((res) => {
-      chrome.storage.local.get({ deliveryBoys: [], caissier_history: {} }, res);
+    const { deliveryBoys: storedDeliveryBoys = [], deliveryBoysDate = "", caissier_history = {} } = await new Promise((res) => {
+      chrome.storage.local.get({ deliveryBoys: [], deliveryBoysDate: "", caissier_history: {} }, res);
     });
     const historyDeliveryBoys = caissier_history[activeDateIso]?.deliveryBoys || [];
+    const sameDateStoredBoys =
+      parseIsoDateOrNull(deliveryBoysDate) === activeDateIso ? storedDeliveryBoys : [];
     const deliveryBoys =
       liveDeliveryBoys.length > 0
         ? liveDeliveryBoys
         : historyDeliveryBoys.length > 0
           ? historyDeliveryBoys
-          : storedDeliveryBoys;
+          : sameDateStoredBoys;
 
-    await buildAndDownloadNonDeliveredWorkbook(results, deliveryBoys);
+    await buildAndDownloadNonDeliveredWorkbook(results, deliveryBoys, activeDateIso);
 
     const cacheNote = results.__fromCache ? " (données récupérées depuis la mémoire >24h)" : "";
     const successMsg = `✅ Exportation réussie : ${totalParcels} colis non livrés exportés (${riderNames.length} livreur(s))${cacheNote} !`;
@@ -3665,14 +3887,16 @@ async function exportCaissierDeliveryBoysExcel() {
         ? toIsoDateStr(getCaissierDateFilter())
         : toIsoDateStr();
     const liveDeliveryBoys = typeof parseRidersFromDOM === "function" ? parseRidersFromDOM().deliveryBoys : [];
-    const { deliveryBoys: storedDeliveryBoys = [], caissier_history = {} } = await new Promise((res) => {
-      chrome.storage.local.get({ deliveryBoys: [], caissier_history: {} }, res);
+    const { deliveryBoys: storedDeliveryBoys = [], deliveryBoysDate = "", caissier_history = {} } = await new Promise((res) => {
+      chrome.storage.local.get({ deliveryBoys: [], deliveryBoysDate: "", caissier_history: {} }, res);
     });
 
+    const sameDateStoredBoys =
+      parseIsoDateOrNull(deliveryBoysDate) === activeDateIso ? storedDeliveryBoys : [];
     let deliveryBoys =
       liveDeliveryBoys.length > 0
         ? liveDeliveryBoys
-        : caissier_history[activeDateIso]?.deliveryBoys || storedDeliveryBoys;
+        : caissier_history[activeDateIso]?.deliveryBoys || sameDateStoredBoys;
 
     if (!deliveryBoys || deliveryBoys.length === 0) {
       alert("Aucune donnée de livreur trouvée sur cette page ou dans l'historique.");
@@ -3976,24 +4200,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.action === "collectAllCaissierRidersParcels") {
     (async () => {
+      const activeDateIso =
+        typeof isCaissierPage === "function" && isCaissierPage()
+          ? toIsoDateStr(getCaissierDateFilter())
+          : toIsoDateStr();
       try {
-        const activeDateIso =
-          typeof isCaissierPage === "function" && isCaissierPage()
-            ? toIsoDateStr(getCaissierDateFilter())
-            : toIsoDateStr();
         const data = await fetchAllRidersNonDeliveredParcels();
         const liveDeliveryBoys =
           typeof parseRidersFromDOM === "function" ? parseRidersFromDOM().deliveryBoys : [];
-        const { caissier_history = {}, deliveryBoys: storedDeliveryBoys = [] } = await new Promise((res) => {
-          chrome.storage.local.get({ caissier_history: {}, deliveryBoys: [] }, res);
+        const { caissier_history = {}, deliveryBoys: storedDeliveryBoys = [], deliveryBoysDate = "" } = await new Promise((res) => {
+          chrome.storage.local.get({ caissier_history: {}, deliveryBoys: [], deliveryBoysDate: "" }, res);
         });
+        const sameDateStoredBoys =
+          parseIsoDateOrNull(deliveryBoysDate) === activeDateIso ? storedDeliveryBoys : [];
         const deliveryBoys =
           liveDeliveryBoys.length > 0
             ? liveDeliveryBoys
-            : caissier_history[activeDateIso]?.deliveryBoys || storedDeliveryBoys;
+            : caissier_history[activeDateIso]?.deliveryBoys || sameDateStoredBoys;
         sendResponse({ status: "ok", data, date: activeDateIso, deliveryBoys });
       } catch (err) {
-        sendResponse({ status: "error", message: err.message });
+        sendResponse({ status: "error", message: err.message, date: activeDateIso });
       }
     })();
     return true; // async response
@@ -4003,11 +4229,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     try {
       const data = extractNonDeliveredParcelsFromDOM();
       saveNonDeliveredParcelsToStorage(data)
-        .then(() => {
-          sendResponse({ status: "ok", data });
+        .then((saveRes) => {
+          sendResponse({
+            status: "ok",
+            data: saveRes?.entry || data,
+            date: saveRes?.dateIso || toIsoDateStr(data.date),
+          });
         })
         .catch(() => {
-          sendResponse({ status: "ok", data });
+          sendResponse({ status: "ok", data, date: toIsoDateStr(data.date) });
         });
       return true; // async response
     } catch (e) {
