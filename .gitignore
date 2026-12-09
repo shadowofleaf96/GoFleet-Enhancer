@@ -1,0 +1,11 @@
+# Local environment & credentials — NEVER push to GitHub
+.env
+.env.*
+!.env.example
+env.json
+env.config.js
+
+# OS & Node
+.DS_Store
+Thumbs.db
+node_modules/

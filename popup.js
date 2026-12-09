@@ -208,12 +208,23 @@ function buildRiderSlaDefenseComment({ totalC, livC, ajourneC, annuleC, retNonRe
 
 async function fetchAiRiderSlaComments(riderPayloads) {
   try {
-    const { gofleet_gemini_api_key = "", gofleet_use_ai_comments = false } = await chrome.storage.local.get({
+    const { gofleet_gemini_api_key = "", gofleet_use_ai_comments = undefined } = await chrome.storage.local.get({
       gofleet_gemini_api_key: "",
-      gofleet_use_ai_comments: false,
+      gofleet_use_ai_comments: undefined,
     });
-    const apiKey = String(gofleet_gemini_api_key || "").trim();
-    if (!gofleet_use_ai_comments || !apiKey || !Array.isArray(riderPayloads) || riderPayloads.length === 0) {
+    let envGemKey = "";
+    try {
+      const envResp = await fetch(chrome.runtime.getURL("env.json"));
+      if (envResp && envResp.ok) {
+        const ej = await envResp.json();
+        envGemKey = String(ej?.GEMINI_API_KEY || ej?.geminiApiKey || "").trim();
+      }
+    } catch (_) {}
+
+    const apiKey = String(envGemKey || gofleet_gemini_api_key || "").trim();
+    const isEnabled =
+      typeof gofleet_use_ai_comments === "boolean" ? gofleet_use_ai_comments : Boolean(envGemKey);
+    if (!isEnabled || !apiKey || !Array.isArray(riderPayloads) || riderPayloads.length === 0) {
       return {};
     }
 
@@ -279,8 +290,24 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
       return;
     }
 
-    const { dayName, dateFormatted, dayFull, dateIso } = getDayAndFormattedDateFr(effectiveDateStr);
-    const historyForDate = (stored.gofleet_non_delivered_history || {})[dateIso] || {};
+    const rowUniqueDates = Array.from(
+      new Set(deliveryBoys.map((b) => parseIsoDateOrNull(b?.workDate)).filter(Boolean))
+    ).sort();
+    const isMultiDate =
+      (targetDateStr === "MULTI" && rowUniqueDates.length > 1) ||
+      (!targetDateStr && rowUniqueDates.length > 1);
+    if (targetDateStr === "MULTI" && rowUniqueDates.length === 1) {
+      effectiveDateStr = rowUniqueDates[0];
+    }
+
+    const { dayName, dateFormatted, dayFull, dateIso } = getDayAndFormattedDateFr(
+      isMultiDate ? rowUniqueDates[0] : effectiveDateStr
+    );
+    const displayPeriodLabel = isMultiDate
+      ? `Du ${rowUniqueDates[0]} au ${rowUniqueDates[rowUniqueDates.length - 1]}`
+      : dayFull;
+    const allNdHistory = stored.gofleet_non_delivered_history || {};
+    const historyForDate = allNdHistory[dateIso] || {};
     const byRiderMap = stored.gofleet_non_delivered_by_rider || {};
     const normalizeRiderKey = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
     const knownTourneeIds = new Set(
@@ -295,23 +322,27 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
 
     const nonDeliveredByRider = new Map();
     const nonDeliveredByTournee = new Map();
-    const registerEntry = (k, v, fromHist) => {
+    const registerEntry = (k, v, fromHist, targetIso) => {
       const expectedTid = tourneeByRiderName.get(normalizeRiderKey(v?.livreur || k)) || null;
-      if (!isNonDeliveredEntryForDate(v, dateIso, expectedTid, fromHist, knownTourneeIds)) return;
-      const cleanParcels = filterParcelsForDayAndTournee(v.parcels || [], dateIso, v.tourneeId || expectedTid);
+      if (!isNonDeliveredEntryForDate(v, targetIso, expectedTid, fromHist, knownTourneeIds)) return;
+      const cleanParcels = filterParcelsForDayAndTournee(v.parcels || [], targetIso, v.tourneeId || expectedTid);
       if (Array.isArray(v.parcels) && v.parcels.length > 0 && cleanParcels.length === 0) return;
       const cleanEntry = { ...v, parcels: cleanParcels, __fromDateHistory: fromHist };
       const rKey = normalizeRiderKey(v.livreur || k);
+      if (!nonDeliveredByRider.has(`${targetIso}::${rKey}`) || fromHist) nonDeliveredByRider.set(`${targetIso}::${rKey}`, cleanEntry);
       if (!nonDeliveredByRider.has(rKey) || fromHist) nonDeliveredByRider.set(rKey, cleanEntry);
       if (v.tourneeId && v.tourneeId !== "N/A" && (!nonDeliveredByTournee.has(String(v.tourneeId)) || fromHist)) {
         nonDeliveredByTournee.set(String(v.tourneeId), cleanEntry);
       }
     };
-    Object.entries(byRiderMap).forEach(([k, v]) => registerEntry(k, v, false));
-    Object.entries(historyForDate).forEach(([k, v]) => registerEntry(k, v, true));
+    Object.entries(byRiderMap).forEach(([k, v]) => registerEntry(k, v, false, dateIso));
+    const datesToLoad = isMultiDate ? rowUniqueDates : [dateIso];
+    datesToLoad.forEach((dKey) => {
+      Object.entries(allNdHistory[dKey] || {}).forEach(([k, v]) => registerEntry(k, v, true, dKey));
+    });
     const wb = await XlsxPopulate.fromBlankAsync();
     const ws = wb.sheet(0);
-    ws.name(`SYNTHESE_${dateIso}`);
+    ws.name(isMultiDate ? "SYNTHESE_RECHERCHE" : `SYNTHESE_${dateIso}`);
     ws.gridLinesVisible(true);
 
     // Column Widths (10 columns A to J)
@@ -344,10 +375,13 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
         verticalAlignment: "center"
       });
 
-    // Row 2: Subtitle Metadata
+    // Row 2: Subtitle Metadata (updated after multi-day consolidation if needed)
+    const riderCountTarget = isMultiDate
+      ? new Set(deliveryBoys.map((b) => normalizeRiderKey(b.name))).size
+      : deliveryBoys.length;
     ws.row(2).height(20);
     ws.range("A2:J2").merged(true).value(
-      `📅 Jour d'activité : ${dayFull} | 🛵 ${deliveryBoys.length} livreur(s) actif(s) | Export mis à jour automatiquement via GoFleet Enhancer`
+      `📅 Période : ${displayPeriodLabel} | 🛵 ${riderCountTarget} livreur(s)${isMultiDate ? ` (${rowUniqueDates.length} jours cumulés)` : ""} | Export mis à jour automatiquement via GoFleet Enhancer`
     ).style({
       fill: "1E293B",
       fontColor: "94A3B8",
@@ -367,7 +401,7 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
     ws.row(6).height(22);
 
     const startRow = 9;
-    const endRow = startRow + deliveryBoys.length - 1;
+    const endRow = startRow + riderCountTarget - 1;
 
     function styleCard(colStart, colEnd, title, titleFill, titleColor, formulaOrVal, valColor, borderColor, isPct = false, isDate = false, isBig = false) {
       const titleTarget = colStart === colEnd
@@ -411,7 +445,7 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
       });
     }
 
-    styleCard("A", "B", "📅 JOUR DE L'EXPORT", "F1F5F9", "334155", dayFull, "0F172A", "CBD5E1", false, true, false);
+    styleCard("A", "B", isMultiDate ? "📅 PÉRIODE DE L'EXPORT" : "📅 JOUR DE L'EXPORT", "F1F5F9", "334155", displayPeriodLabel, "0F172A", "CBD5E1", false, !isMultiDate, false);
     styleCard("C", "D", "📦 TOTAL COLIS ASSIGNÉS", "F1F5F9", "475569", `SUM(D${startRow}:D${endRow})`, "0F172A", "CBD5E1", false, false, false);
     styleCard("E", "F", "✅ TOTAL COLIS LIVRÉS", "ECFDF5", "065F46", `SUM(E${startRow}:E${endRow})`, "059669", "A7F3D0", false, false, false);
     styleCard("G", "G", "⏸️ COLIS AJOURNÉ", "FFFBEB", "B45309", `SUM(F${startRow}:F${endRow})`, "D97706", "FDE68A", false, false, false);
@@ -425,7 +459,7 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
     ws.row(8).height(28);
     const headers = [
       { col: "A", text: "N°" },
-      { col: "B", text: "Date / Jour" },
+      { col: "B", text: isMultiDate ? "Période / Jours" : "Date / Jour" },
       { col: "C", text: "Livreur / Tournée" },
       { col: "D", text: "Total Colis" },
       { col: "E", text: "Livrés" },
@@ -471,9 +505,7 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
       );
     };
 
-    deliveryBoys.forEach((entry, index) => {
-      const r = startRow + index;
-      const bg = (index % 2 === 0) ? "FFFFFF" : "F8FAFC";
+    const resolvedRows = deliveryBoys.map((entry) => {
       const totalC = Number(entry.totalColis) || 0;
       const livC = Number(entry.livree) || 0;
       const nonLivC = Number(entry.nonLivree) || 0;
@@ -481,12 +513,15 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
       const retNonRec = Number(entry.retourNonRecupere) || 0;
 
       // Resolve Ajourné & Annulé strictly from same-day + same-tournee parcels (zero cross-day mixing)
+      const entryIso = parseIsoDateOrNull(entry.workDate) || dateIso;
+      const entryDayLabel = entry.workDate ? getDayAndFormattedDateFr(entryIso).dayFull : dayFull;
       const rawCached =
         (entry.tourneeId && nonDeliveredByTournee.get(String(entry.tourneeId))) ||
+        nonDeliveredByRider.get(`${entryIso}::${normalizeRiderKey(entry.name)}`) ||
         nonDeliveredByRider.get(normalizeRiderKey(entry.name));
       const cachedND =
         rawCached &&
-        isNonDeliveredEntryForDate(rawCached, dateIso, entry.tourneeId, !!rawCached.__fromDateHistory, knownTourneeIds)
+        isNonDeliveredEntryForDate(rawCached, entryIso, entry.tourneeId, !!rawCached.__fromDateHistory, knownTourneeIds)
           ? rawCached
           : null;
 
@@ -495,7 +530,7 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
 
       const validCachedParcels =
         nonLivC > 0 && cachedND && Array.isArray(cachedND.parcels)
-          ? filterParcelsForDayAndTournee(cachedND.parcels, dateIso, entry.tourneeId).filter(isValidParcelItem)
+          ? filterParcelsForDayAndTournee(cachedND.parcels, entryIso, entry.tourneeId).filter(isValidParcelItem)
           : [];
 
       if (validCachedParcels.length > 0) {
@@ -511,23 +546,77 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
       if (ajourneC === null) ajourneC = 0;
       if (annuleC === null) annuleC = 0;
 
+      return {
+        name: entry.name,
+        workDate: entryIso,
+        entryDayLabel,
+        totalC,
+        livC,
+        ajourneC,
+        annuleC,
+        retRec,
+        retNonRec,
+      };
+    });
+
+    let displayRows = resolvedRows;
+    if (isMultiDate) {
+      const byRider = new Map();
+      resolvedRows.forEach((row) => {
+        const key = normalizeRiderKey(row.name);
+        if (!byRider.has(key)) {
+          byRider.set(key, {
+            name: row.name,
+            datesSet: new Set(),
+            totalC: 0,
+            livC: 0,
+            ajourneC: 0,
+            annuleC: 0,
+            retRec: 0,
+            retNonRec: 0,
+          });
+        }
+        const agg = byRider.get(key);
+        if (row.workDate) agg.datesSet.add(row.workDate);
+        agg.totalC += row.totalC;
+        agg.livC += row.livC;
+        agg.ajourneC += row.ajourneC;
+        agg.annuleC += row.annuleC;
+        agg.retRec += row.retRec;
+        agg.retNonRec += row.retNonRec;
+      });
+      displayRows = Array.from(byRider.values())
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((agg) => {
+          const rDates = Array.from(agg.datesSet).sort();
+          const periodLabel =
+            rDates.length <= 1
+              ? getDayAndFormattedDateFr(rDates[0] || dateIso).dayFull
+              : `${getDayAndFormattedDateFr(rDates[0]).dateFormatted} - ${getDayAndFormattedDateFr(rDates[rDates.length - 1]).dateFormatted} (${rDates.length}j)`;
+          return { ...agg, entryDayLabel: periodLabel };
+        });
+    }
+
+    displayRows.forEach((row, index) => {
+      const r = startRow + index;
+      const bg = (index % 2 === 0) ? "FFFFFF" : "F8FAFC";
       ws.row(r).height(24);
       ws.cell("A" + r).value(index + 1).style({ fill: bg, fontColor: "64748B", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
-      ws.cell("B" + r).value(dayFull).style({ fill: bg, fontColor: "475569", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
-      ws.cell("C" + r).value(entry.name).style({ fill: bg, fontColor: "1E293B", bold: true, horizontalAlignment: "left", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
-      ws.cell("D" + r).value(totalC).style({ fill: bg, fontColor: "0F172A", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
-      ws.cell("E" + r).value(livC).style({ fill: "F0FDF4", fontColor: "059669", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
-      ws.cell("F" + r).value(ajourneC).style({ fill: "FFFBEB", fontColor: "B45309", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
-      ws.cell("G" + r).value(annuleC).style({ fill: "FFF1F2", fontColor: "E11D48", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
-      ws.cell("H" + r).value(retRec).style({ fill: bg, fontColor: "0D9488", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
-      ws.cell("I" + r).value(retNonRec).style({ fill: bg, fontColor: "64748B", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+      ws.cell("B" + r).value(row.entryDayLabel).style({ fill: bg, fontColor: "475569", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
+      ws.cell("C" + r).value(row.name).style({ fill: bg, fontColor: "1E293B", bold: true, horizontalAlignment: "left", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
+      ws.cell("D" + r).value(row.totalC).style({ fill: bg, fontColor: "0F172A", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+      ws.cell("E" + r).value(row.livC).style({ fill: "F0FDF4", fontColor: "059669", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+      ws.cell("F" + r).value(row.ajourneC).style({ fill: "FFFBEB", fontColor: "B45309", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+      ws.cell("G" + r).value(row.annuleC).style({ fill: "FFF1F2", fontColor: "E11D48", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+      ws.cell("H" + r).value(row.retRec).style({ fill: bg, fontColor: "0D9488", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+      ws.cell("I" + r).value(row.retNonRec).style({ fill: bg, fontColor: "64748B", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
       ws.cell("J" + r).formula(`IF(D${r}>0, E${r}/D${r}, 0)`).style({ fill: bg, fontColor: "2563EB", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "0.0%" });
     });
 
     // Total row
-    const totalRow = endRow + 1;
+    const totalRow = startRow + displayRows.length;
     ws.row(totalRow).height(28);
-    ws.range(`A${totalRow}:C${totalRow}`).merged(true).value(`TOTAL GÉNÉRAL (${deliveryBoys.length} livreurs)`)
+    ws.range(`A${totalRow}:C${totalRow}`).merged(true).value(`TOTAL GÉNÉRAL (${displayRows.length} livreurs)`)
       .style({ fill: "0F172A", fontColor: "FFFFFF", bold: true, fontSize: 10, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A" });
     ws.cell(`D${totalRow}`).formula(`SUM(D${startRow}:D${endRow})`).style({ fill: "0F172A", fontColor: "FFFFFF", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A", numberFormat: "#,##0" });
     ws.cell(`E${totalRow}`).formula(`SUM(E${startRow}:E${endRow})`).style({ fill: "0F172A", fontColor: "34D399", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A", numberFormat: "#,##0" });
@@ -537,11 +626,45 @@ async function generateDeliveryExcel(customData = null, targetDateStr = null) {
     ws.cell(`I${totalRow}`).formula(`SUM(I${startRow}:I${endRow})`).style({ fill: "0F172A", fontColor: "CBD5E1", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A", numberFormat: "#,##0" });
     ws.cell(`J${totalRow}`).formula(`IF(D${totalRow}>0, E${totalRow}/D${totalRow}, 0)`).style({ fill: "0F172A", fontColor: "60A5FA", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A", numberFormat: "0.0%" });
 
+    if (isMultiDate) {
+      const wsDet = wb.addSheet("DETAIL_PAR_JOUR");
+      for (const [col, w] of Object.entries(colWidths)) {
+        wsDet.column(col).width(w);
+      }
+      wsDet.row(1).height(34);
+      wsDet.range("A1:J1").merged(true).value("DÉTAIL JOURNALIER PAR LIVREUR")
+        .style({ fill: "0F172A", fontColor: "FFFFFF", bold: true, fontSize: 13, fontFamily: "Segoe UI", horizontalAlignment: "center", verticalAlignment: "center" });
+      wsDet.row(3).height(24);
+      headers.forEach((h) => {
+        wsDet.cell(h.col + "3").value(h.col === "B" ? "Date / Jour" : h.text).style({
+          fill: "1E293B", fontColor: "FFFFFF", bold: true, fontSize: 9.5, fontFamily: "Segoe UI",
+          horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "0F172A"
+        });
+      });
+      resolvedRows.forEach((row, idx) => {
+        const rn = 4 + idx;
+        const bg = (idx % 2 === 0) ? "FFFFFF" : "F8FAFC";
+        wsDet.row(rn).height(22);
+        wsDet.cell("A" + rn).value(idx + 1).style({ fill: bg, fontColor: "64748B", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
+        wsDet.cell("B" + rn).value(row.entryDayLabel).style({ fill: bg, fontColor: "475569", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
+        wsDet.cell("C" + rn).value(row.name).style({ fill: bg, fontColor: "1E293B", bold: true, horizontalAlignment: "left", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0" });
+        wsDet.cell("D" + rn).value(row.totalC).style({ fill: bg, fontColor: "0F172A", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+        wsDet.cell("E" + rn).value(row.livC).style({ fill: "F0FDF4", fontColor: "059669", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+        wsDet.cell("F" + rn).value(row.ajourneC).style({ fill: "FFFBEB", fontColor: "B45309", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+        wsDet.cell("G" + rn).value(row.annuleC).style({ fill: "FFF1F2", fontColor: "E11D48", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+        wsDet.cell("H" + rn).value(row.retRec).style({ fill: bg, fontColor: "0D9488", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+        wsDet.cell("I" + rn).value(row.retNonRec).style({ fill: bg, fontColor: "64748B", horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "#,##0" });
+        wsDet.cell("J" + rn).formula(`IF(D${rn}>0, E${rn}/D${rn}, 0)`).style({ fill: bg, fontColor: "2563EB", bold: true, horizontalAlignment: "center", verticalAlignment: "center", border: "thin", borderColor: "E2E8F0", numberFormat: "0.0%" });
+      });
+    }
+
     const blob = await wb.outputAsync("blob");
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `EXPORT_LIVREURS_${dayName.toUpperCase()}_${dateIso}.xlsx`;
+    a.download = isMultiDate
+      ? `EXPORT_LIVREURS_${rowUniqueDates[0]}_AU_${rowUniqueDates[rowUniqueDates.length - 1]}.xlsx`
+      : `EXPORT_LIVREURS_${dayName.toUpperCase()}_${dateIso}.xlsx`;
     document.body.appendChild(a);
     a.click();
 
@@ -871,18 +994,21 @@ async function sendTabMessageWithFallback(tabId, message, tabUrl = "") {
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
-  // Optional Gemini AI Comments settings initialization
+  // Optional Gemini AI Comments settings initialization (supports env.json + chrome.storage fallback)
   const enableAiCheckbox = document.getElementById("enableAiComments");
+  const geminiEnvNote = document.getElementById("geminiEnvNote");
   const geminiKeyRow = document.getElementById("geminiKeyRow");
   const geminiApiInput = document.getElementById("geminiApiKeyInput");
   const saveGeminiBtn = document.getElementById("saveGeminiKeyBtn");
   const aiModeBadge = document.getElementById("aiModeBadge");
+  let envGeminiKey = "";
 
-  function updateAiUi(enabled, hasKey) {
-    if (geminiKeyRow) geminiKeyRow.style.display = enabled ? "flex" : "none";
+  function updateAiUi(enabled, hasKey, fromEnv = false) {
+    if (geminiEnvNote) geminiEnvNote.style.display = enabled && fromEnv ? "block" : "none";
+    if (geminiKeyRow) geminiKeyRow.style.display = enabled && !fromEnv ? "flex" : "none";
     if (aiModeBadge) {
-      if (enabled && hasKey) {
-        aiModeBadge.textContent = "IA Active";
+      if (enabled && (hasKey || fromEnv)) {
+        aiModeBadge.textContent = fromEnv ? "IA Active (ENV)" : "IA Active";
         aiModeBadge.style.background = "#e0e7ff";
         aiModeBadge.style.color = "#4338ca";
       } else if (enabled) {
@@ -898,17 +1024,22 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   if (enableAiCheckbox) {
-    const aiCfg = await chrome.storage.local.get({ gofleet_gemini_api_key: "", gofleet_use_ai_comments: false });
-    enableAiCheckbox.checked = !!aiCfg.gofleet_use_ai_comments;
+    const aiCfg = await chrome.storage.local.get({
+      gofleet_gemini_api_key: "",
+      gofleet_use_ai_comments: undefined,
+    });
+    const resolvedEnabled =
+      typeof aiCfg.gofleet_use_ai_comments === "boolean" ? aiCfg.gofleet_use_ai_comments : false;
+    enableAiCheckbox.checked = resolvedEnabled;
     if (geminiApiInput && aiCfg.gofleet_gemini_api_key) {
       geminiApiInput.value = aiCfg.gofleet_gemini_api_key;
     }
-    updateAiUi(!!aiCfg.gofleet_use_ai_comments, !!(aiCfg.gofleet_gemini_api_key || "").trim());
+    updateAiUi(resolvedEnabled, !!(aiCfg.gofleet_gemini_api_key || "").trim(), false);
 
     enableAiCheckbox.addEventListener("change", async () => {
       const checked = enableAiCheckbox.checked;
       await chrome.storage.local.set({ gofleet_use_ai_comments: checked });
-      updateAiUi(checked, !!(geminiApiInput?.value || "").trim());
+      updateAiUi(checked, !!(envGeminiKey || geminiApiInput?.value || "").trim(), Boolean(envGeminiKey));
     });
   }
 
@@ -916,7 +1047,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     saveGeminiBtn.addEventListener("click", async () => {
       const val = geminiApiInput.value.trim();
       await chrome.storage.local.set({ gofleet_gemini_api_key: val });
-      updateAiUi(!!enableAiCheckbox?.checked, !!val);
+      updateAiUi(!!enableAiCheckbox?.checked, !!(envGeminiKey || val), Boolean(envGeminiKey));
       saveGeminiBtn.textContent = "✓";
       setTimeout(() => { saveGeminiBtn.textContent = "OK"; }, 1200);
     });
@@ -1011,22 +1142,31 @@ document.addEventListener("DOMContentLoaded", async () => {
   const livreurSelect = document.getElementById("livreurDateSelect");
   const historyBadge = document.getElementById("historyBadge");
 
-  chrome.storage.local.get({ caissier_history: {} }, (res) => {
-    const history = res.caissier_history || {};
-    if (!livreurSelect) return;
+  function refreshHistoryDropdown() {
+    chrome.storage.local.get({ caissier_history: {} }, (res) => {
+      const history = res.caissier_history || {};
+      if (!livreurSelect) return;
 
-    const dates = Object.keys(history).sort().reverse();
-    if (dates.length > 0) {
-      if (historyBadge) historyBadge.textContent = `${dates.length} date(s)`;
-      dates.forEach((d) => {
-        const opt = document.createElement("option");
-        opt.value = d;
-        const count = history[d]?.deliveryBoys?.length || 0;
-        opt.textContent = `📅 ${d} (${count} livreurs)`;
-        livreurSelect.appendChild(opt);
-      });
-    }
-  });
+      const prevVal = livreurSelect.value;
+      livreurSelect.innerHTML = `<option value="CURRENT">⚡ Date actuelle / Page ouverte</option>`;
+
+      const dates = Object.keys(history).sort().reverse();
+      if (dates.length > 0) {
+        if (historyBadge && prevVal === "CURRENT") historyBadge.textContent = `${dates.length} date(s)`;
+        dates.forEach((d) => {
+          const opt = document.createElement("option");
+          opt.value = d;
+          const count = history[d]?.deliveryBoys?.length || 0;
+          opt.textContent = `📅 ${d} (${count} livreurs)`;
+          livreurSelect.appendChild(opt);
+        });
+      }
+      if (prevVal && Array.from(livreurSelect.options || []).some((o) => o.value === prevVal)) {
+        livreurSelect.value = prevVal;
+      }
+    });
+  }
+  refreshHistoryDropdown();
 
   if (livreurSelect) {
     livreurSelect.addEventListener("change", () => {
@@ -1066,6 +1206,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         // If user selected a specific historical date from dropdown
         if (selectedDate !== "CURRENT") {
+          sendSwDbMessage({ action: "dbSyncDate", dateIso: selectedDate });
           const { caissier_history = {} } = await chrome.storage.local.get(
             "caissier_history"
           );
@@ -1683,8 +1824,28 @@ document.addEventListener("DOMContentLoaded", async () => {
       return { success: false };
     }
 
-    // Resolve export date from explicit targetDateStr or unique/dominant date inside map
-    let exportDateIso = parseIsoDateOrNull(targetDateStr);
+    // Resolve export date / multi-day period from explicit targetDateStr or dates inside map
+    const collectedIsoDates = new Set();
+    riderNames.forEach((n) => {
+      const r = map[n] || {};
+      if (Array.isArray(r.dates)) {
+        r.dates.forEach((d) => {
+          const iso = parseIsoDateOrNull(d);
+          if (iso) collectedIsoDates.add(iso);
+        });
+      }
+      const rIso = parseIsoDateOrNull(r.dateIso || r.date);
+      if (rIso) collectedIsoDates.add(rIso);
+      (Array.isArray(r.parcels) ? r.parcels : []).forEach((p) => {
+        const pIso = parseIsoDateOrNull(p?.dateIso || p?.date);
+        if (pIso) collectedIsoDates.add(pIso);
+      });
+    });
+    const sortedCollectedDates = Array.from(collectedIsoDates).sort();
+    const explicitIso = targetDateStr && targetDateStr !== "MULTI" ? parseIsoDateOrNull(targetDateStr) : null;
+    const isMultiPeriod = Boolean(targetDateStr === "MULTI" || (!explicitIso && sortedCollectedDates.length > 1));
+
+    let exportDateIso = explicitIso;
     if (!exportDateIso) {
       const dateCounts = {};
       riderNames.forEach((n) => {
@@ -1693,15 +1854,26 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (rIso) dateCounts[rIso] = (dateCounts[rIso] || 0) + 1;
       });
       const sortedDates = Object.entries(dateCounts).sort((a, b) => b[1] - a[1]);
-      exportDateIso = sortedDates.length > 0 ? sortedDates[0][0] : toIsoDateStr();
+      exportDateIso = sortedDates.length > 0 ? sortedDates[0][0] : (sortedCollectedDates[0] || toIsoDateStr());
     }
 
     const normalizeKey = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
     const deliveryByRider = new Map();
     const deliveryByTournee = new Map();
+    const deliveryAggByRider = new Map();
     (deliveryBoys || []).forEach((b) => {
       if (!b) return;
-      if (b.name) deliveryByRider.set(normalizeKey(b.name), b);
+      const nKey = b.name ? normalizeKey(b.name) : "";
+      if (nKey) {
+        deliveryByRider.set(nKey, b);
+        if (!deliveryAggByRider.has(nKey)) {
+          deliveryAggByRider.set(nKey, { name: b.name, totalColis: 0, livree: 0, retourNonRecupere: 0 });
+        }
+        const agg = deliveryAggByRider.get(nKey);
+        agg.totalColis += Number(b.totalColis) || 0;
+        agg.livree += Number(b.livree) || 0;
+        agg.retourNonRecupere += Number(b.retourNonRecupere) || 0;
+      }
       if (b.tourneeId && b.tourneeId !== "N/A") deliveryByTournee.set(String(b.tourneeId).trim(), b);
     });
 
@@ -1737,19 +1909,26 @@ document.addEventListener("DOMContentLoaded", async () => {
       const rTid = r.tourneeId && r.tourneeId !== "N/A" ? String(r.tourneeId).trim() : "";
       const rIso = parseIsoDateOrNull(r.dateIso || r.date) || exportDateIso;
 
-      let dbMatch = rTid ? deliveryByTournee.get(rTid) : null;
-      if (!dbMatch) {
-        const cand = deliveryByRider.get(normalizeKey(name));
-        if (cand) {
-          const cTid = cand.tourneeId && cand.tourneeId !== "N/A" ? String(cand.tourneeId).trim() : "";
-          if (!rTid || !cTid || rTid === cTid) dbMatch = cand;
+      const entryIsMulti = Boolean(isMultiPeriod || r.isMultiDate || (Array.isArray(r.dates) && r.dates.length > 1));
+      let dbMatch = null;
+      let validParcels = [];
+      if (entryIsMulti) {
+        dbMatch = deliveryAggByRider.get(normalizeKey(name)) || null;
+        validParcels = (Array.isArray(r.parcels) ? r.parcels : []).filter((p) => p && !isReturnParcel(p));
+      } else {
+        dbMatch = rTid ? deliveryByTournee.get(rTid) : null;
+        if (!dbMatch) {
+          const cand = deliveryByRider.get(normalizeKey(name));
+          if (cand) {
+            const cTid = cand.tourneeId && cand.tourneeId !== "N/A" ? String(cand.tourneeId).trim() : "";
+            if (!rTid || !cTid || rTid === cTid) dbMatch = cand;
+          }
         }
+        validParcels =
+          r.fromCache && dbMatch && Number(dbMatch.nonLivree) === 0
+            ? []
+            : filterParcelsForDayAndTournee(r.parcels || [], rIso, rTid).filter((p) => p && !isReturnParcel(p));
       }
-
-      const validParcels =
-        r.fromCache && dbMatch && Number(dbMatch.nonLivree) === 0
-          ? []
-          : filterParcelsForDayAndTournee(r.parcels || [], rIso, rTid).filter((p) => p && !isReturnParcel(p));
       totalParcelsCount += validParcels.length;
 
       const ajournesList = [];
@@ -1833,12 +2012,14 @@ document.addEventListener("DOMContentLoaded", async () => {
         focusCat: "all",
       });
 
-      const rDayInfo = getDayAndFormattedDateFr(r.date || null);
+      const riderDisplayStr = entryIsMulti
+        ? (r.date || "")
+        : (r.date ? getDayAndFormattedDateFr(r.date).dayFull : "");
 
       riderStats.push({
         livreur: name,
         tourneeId: r.tourneeId || "N/A",
-        date: r.date ? rDayInfo.dayFull : "",
+        date: riderDisplayStr,
         count: validParcels.length,
         ajournes: ajournesList.length,
         annules: annulesList.length,
@@ -1885,7 +2066,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     const sortedRepartition = Object.values(repartitionCounts).sort((a, b) => b.count - a.count);
     const ajournePct = totalParcelsCount > 0 ? ((totalAjournes / totalParcelsCount) * 100).toFixed(1) : "0.0";
     const annulePct = totalParcelsCount > 0 ? ((totalAnnules / totalParcelsCount) * 100).toFixed(1) : "0.0";
-    const { dayName, dayFull, dateFile } = getDayAndFormattedDateFr(exportDateIso);
+    const singleDayInfo = getDayAndFormattedDateFr(exportDateIso);
+    const dayName = isMultiPeriod && sortedCollectedDates.length > 1 ? "MULTI_JOURS" : singleDayInfo.dayName;
+    const dayFull =
+      isMultiPeriod && sortedCollectedDates.length > 1
+        ? `Du ${getDayAndFormattedDateFr(sortedCollectedDates[0]).dateFormatted} au ${getDayAndFormattedDateFr(sortedCollectedDates[sortedCollectedDates.length - 1]).dateFormatted} (${sortedCollectedDates.length} jours)`
+        : singleDayInfo.dayFull;
+    const dateFile =
+      isMultiPeriod && sortedCollectedDates.length > 1
+        ? `${sortedCollectedDates[0]}_AU_${sortedCollectedDates[sortedCollectedDates.length - 1]}`
+        : singleDayInfo.dateFile;
 
     // A) XlsxPopulate Rich Modern Export
     if (typeof XlsxPopulate !== "undefined") {
@@ -2499,6 +2689,10 @@ document.addEventListener("DOMContentLoaded", async () => {
           }
         }
 
+        if (selectedDate !== "CURRENT") {
+          sendSwDbMessage({ action: "dbSyncDate", dateIso: selectedDate });
+        }
+
         const histDeliveryBoys = caissier_history[targetDateIso]?.deliveryBoys || [];
         const sameDateStoredBoys =
           parseIsoDateOrNull(deliveryBoysDate) === targetDateIso ? deliveryBoys : [];
@@ -2528,6 +2722,481 @@ document.addEventListener("DOMContentLoaded", async () => {
       } finally {
         exportNonDeliveredBtn.disabled = false;
         exportNonDeliveredBtn.innerHTML = originalHtml;
+      }
+    });
+  }
+
+  // --- Supabase Cloud Database Config & Lookup Module ---
+  const dbStatusBadge = document.getElementById("dbStatusBadge");
+  const openDbDashboardBtn = document.getElementById("openDbDashboardBtn");
+  const toggleDbSearchBtn = document.getElementById("toggleDbSearchBtn");
+  const toggleDbConfigBtn = document.getElementById("toggleDbConfigBtn");
+  const dbConfigPanel = document.getElementById("dbConfigPanel");
+  const dbEnvBanner = document.getElementById("dbEnvBanner");
+  const dbManualInputsWrap = document.getElementById("dbManualInputsWrap");
+  const dbSearchPanel = document.getElementById("dbSearchPanel");
+  const supabaseUrlInput = document.getElementById("supabaseUrlInput");
+  const supabaseKeyInput = document.getElementById("supabaseKeyInput");
+  const supabaseAutoSyncCheckbox = document.getElementById("supabaseAutoSyncCheckbox");
+  const saveDbConfigBtn = document.getElementById("saveDbConfigBtn");
+  const copySqlSchemaBtn = document.getElementById("copySqlSchemaBtn");
+  const syncLocalToDbBtn = document.getElementById("syncLocalToDbBtn");
+  const dbConfigFeedback = document.getElementById("dbConfigFeedback");
+  const dbDateFromInput = document.getElementById("dbDateFrom");
+  const dbDateToInput = document.getElementById("dbDateTo");
+  const dbRiderQueryInput = document.getElementById("dbRiderQuery");
+  const dbTourneeQueryInput = document.getElementById("dbTourneeQuery");
+  const dbSearchBtn = document.getElementById("dbSearchBtn");
+  const dbClearSearchBtn = document.getElementById("dbClearSearchBtn");
+  const dbSearchSummary = document.getElementById("dbSearchSummary");
+  const dbSearchResults = document.getElementById("dbSearchResults");
+  const dbSearchActions = document.getElementById("dbSearchActions");
+  const dbExportRidersBtn = document.getElementById("dbExportRidersBtn");
+  const dbExportNonDeliveredBtn = document.getElementById("dbExportNonDeliveredBtn");
+  const dbRestoreLocalBtn = document.getElementById("dbRestoreLocalBtn");
+
+  let lastDbSearchState = { rows: [], deliveryBoys: [], ridersMap: {}, filters: {} };
+
+  function escHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function sendSwDbMessage(payload) {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage(payload, (resp) => {
+        if (chrome.runtime?.lastError) {
+          return resolve({ ok: false, message: chrome.runtime.lastError.message });
+        }
+        resolve(resp || { ok: false, message: "Pas de réponse du service worker." });
+      });
+    });
+  }
+
+  function setDbStatusBadge(mode, text) {
+    if (!dbStatusBadge) return;
+    dbStatusBadge.textContent = text;
+    if (mode === "ok") {
+      dbStatusBadge.style.background = "#dcfce7";
+      dbStatusBadge.style.color = "#166534";
+    } else if (mode === "err") {
+      dbStatusBadge.style.background = "#fee2e2";
+      dbStatusBadge.style.color = "#991b1b";
+    } else {
+      dbStatusBadge.style.background = "#f1f5f9";
+      dbStatusBadge.style.color = "#475569";
+    }
+  }
+
+  function showDbConfigMsg(ok, msg) {
+    if (!dbConfigFeedback) return;
+    dbConfigFeedback.style.display = "block";
+    dbConfigFeedback.style.background = ok ? "#f0fdf4" : "#fef2f2";
+    dbConfigFeedback.style.color = ok ? "#166534" : "#991b1b";
+    dbConfigFeedback.style.border = `1px solid ${ok ? "#bbf7d0" : "#fecaca"}`;
+    dbConfigFeedback.textContent = msg;
+  }
+
+  let envModeActive = false;
+
+  async function initDbUiState() {
+    const resp = await sendSwDbMessage({ action: "dbGetConfig" });
+    if (resp?.ok && resp.config) {
+      envModeActive = Boolean(resp.config.envConfigured);
+      if (dbEnvBanner) dbEnvBanner.style.display = envModeActive ? "block" : "none";
+      if (dbManualInputsWrap) dbManualInputsWrap.style.display = envModeActive ? "none" : "flex";
+      if (saveDbConfigBtn) saveDbConfigBtn.textContent = envModeActive ? "Tester connexion (ENV)" : "Tester & Sauvegarder";
+
+      if (supabaseUrlInput && !envModeActive) supabaseUrlInput.value = resp.config.url || "";
+      if (supabaseKeyInput && !envModeActive) supabaseKeyInput.value = resp.config.key || "";
+      if (supabaseAutoSyncCheckbox) supabaseAutoSyncCheckbox.checked = resp.config.autoSync !== false;
+
+      if (resp.config.geminiApiKey) {
+        envGeminiKey = resp.config.geminiApiKey;
+        const aiStored = await chrome.storage.local.get({ gofleet_use_ai_comments: undefined });
+        const enabledByUserOrEnv =
+          typeof aiStored.gofleet_use_ai_comments === "boolean" ? aiStored.gofleet_use_ai_comments : true;
+        if (enableAiCheckbox) enableAiCheckbox.checked = enabledByUserOrEnv;
+        updateAiUi(enabledByUserOrEnv, true, true);
+      }
+
+      if (resp.configured) {
+        setDbStatusBadge("ok", envModeActive ? "Connecté (ENV)" : "Connecté");
+        if (resp.config.autoSync !== false) {
+          sendSwDbMessage({ action: "dbAutoBackfillArchive" }).then((bf) => {
+            if (bf?.ok && bf.syncedDays > 0) {
+              setDbStatusBadge("ok", `${envModeActive ? "Connecté (ENV)" : "Connecté"} (+${bf.syncedDays}j)`);
+            }
+          });
+        }
+      } else {
+        setDbStatusBadge("idle", "Non configuré");
+      }
+    }
+  }
+  await initDbUiState();
+
+  if (toggleDbConfigBtn && dbConfigPanel) {
+    toggleDbConfigBtn.addEventListener("click", () => {
+      const open = dbConfigPanel.style.display === "flex";
+      dbConfigPanel.style.display = open ? "none" : "flex";
+      if (!open && dbSearchPanel) dbSearchPanel.style.display = "none";
+    });
+  }
+
+  if (toggleDbSearchBtn && dbSearchPanel) {
+    toggleDbSearchBtn.addEventListener("click", () => {
+      const open = dbSearchPanel.style.display === "flex";
+      dbSearchPanel.style.display = open ? "none" : "flex";
+      if (!open && dbConfigPanel) dbConfigPanel.style.display = "none";
+    });
+  }
+
+  if (saveDbConfigBtn) {
+    saveDbConfigBtn.addEventListener("click", async () => {
+      const orig = saveDbConfigBtn.textContent;
+      saveDbConfigBtn.disabled = true;
+      saveDbConfigBtn.textContent = "Test...";
+      try {
+        const payloadCfg = envModeActive
+          ? { autoSync: supabaseAutoSyncCheckbox ? supabaseAutoSyncCheckbox.checked : true }
+          : {
+              url: supabaseUrlInput?.value || "",
+              key: supabaseKeyInput?.value || "",
+              autoSync: supabaseAutoSyncCheckbox ? supabaseAutoSyncCheckbox.checked : true,
+            };
+        const res = await sendSwDbMessage({
+          action: "dbSaveAndTestConfig",
+          config: payloadCfg,
+        });
+        if (res?.ok) {
+          setDbStatusBadge("ok", res?.config?.envConfigured || envModeActive ? "Connecté (ENV)" : "Connecté");
+          const bf = res.backfill;
+          const bfNote =
+            bf?.ok && bf.syncedDays > 0
+              ? ` • ${bf.syncedDays} jour(s) d'archive locale synchronisé(s) automatiquement (${bf.syncedRiders} ligne(s)).`
+              : "";
+          showDbConfigMsg(true, `✅ ${res.message}${bfNote}`);
+        } else {
+          setDbStatusBadge("err", res?.needsSchema ? "SQL requis" : "Erreur");
+          showDbConfigMsg(false, `❌ ${res?.message || "Échec de connexion"}`);
+        }
+      } finally {
+        saveDbConfigBtn.disabled = false;
+        saveDbConfigBtn.textContent = orig;
+      }
+    });
+  }
+
+  if (copySqlSchemaBtn) {
+    copySqlSchemaBtn.addEventListener("click", async () => {
+      try {
+        const resp = await fetch(chrome.runtime.getURL("supabase_schema.sql"));
+        const sqlText = await resp.text();
+        await navigator.clipboard.writeText(sqlText);
+        showDbConfigMsg(true, "📋 Script SQL copié ! Collez-le dans Supabase > SQL Editor > Run.");
+      } catch (err) {
+        showDbConfigMsg(false, `Impossible de copier le SQL : ${err.message}`);
+      }
+    });
+  }
+
+  if (syncLocalToDbBtn) {
+    syncLocalToDbBtn.addEventListener("click", async () => {
+      const orig = syncLocalToDbBtn.textContent;
+      syncLocalToDbBtn.disabled = true;
+      syncLocalToDbBtn.textContent = "⏳ Synchronisation en cours...";
+      try {
+        const res = await sendSwDbMessage({ action: "dbSyncAllLocalHistory" });
+        if (res?.ok) {
+          setDbStatusBadge("ok", "Connecté");
+          showDbConfigMsg(
+            true,
+            `✅ Synchronisé : ${res.syncedDays} jour(s), ${res.syncedRiders} ligne(s) livreurs, ${res.syncedParcels} colis non livrés.`
+          );
+        } else {
+          showDbConfigMsg(false, `❌ ${res?.message || "Synchronisation impossible"}`);
+        }
+      } finally {
+        syncLocalToDbBtn.disabled = false;
+        syncLocalToDbBtn.textContent = orig;
+      }
+    });
+  }
+
+  if (openDbDashboardBtn) {
+    openDbDashboardBtn.addEventListener("click", () => {
+      const qs = new URLSearchParams();
+      if (dbDateFromInput?.value) qs.set("dateFrom", dbDateFromInput.value);
+      if (dbDateToInput?.value) qs.set("dateTo", dbDateToInput.value);
+      if (dbRiderQueryInput?.value) qs.set("rider", dbRiderQueryInput.value.trim());
+      if (dbTourneeQueryInput?.value) qs.set("tournee", dbTourneeQueryInput.value.trim());
+      const url = chrome.runtime.getURL(`dashboard.html${qs.toString() ? `?${qs.toString()}` : ""}`);
+      chrome.tabs.create({ url });
+    });
+  }
+
+  function renderDbSearchResults(rows) {
+    if (!dbSearchSummary || !dbSearchResults || !dbSearchActions) return;
+    if (!rows || rows.length === 0) {
+      dbSearchSummary.style.display = "block";
+      dbSearchSummary.style.background = "#fffbeb";
+      dbSearchSummary.style.color = "#92400e";
+      dbSearchSummary.style.borderColor = "#fde68a";
+      dbSearchSummary.textContent = "Aucun enregistrement trouvé dans 'marjane'.";
+      dbSearchResults.style.display = "none";
+      dbSearchActions.style.display = "none";
+      return;
+    }
+
+    let totC = 0;
+    let totLiv = 0;
+    const uniqueDates = new Set();
+    const riderGroups = new Map();
+    rows.forEach((r) => {
+      totC += Number(r.total_colis) || 0;
+      totLiv += Number(r.livree) || 0;
+      if (r.work_date) uniqueDates.add(r.work_date);
+      const rKey = String(r.rider_name || "").toLowerCase().replace(/\s+/g, " ").trim();
+      if (!riderGroups.has(rKey)) riderGroups.set(rKey, { name: r.rider_name, days: [] });
+      riderGroups.get(rKey).days.push(r);
+    });
+    const avgRate = totC > 0 ? ((totLiv / totC) * 100).toFixed(1) : "0.0";
+
+    dbSearchSummary.style.display = "block";
+    dbSearchSummary.style.background = "#f0fdf4";
+    dbSearchSummary.style.color = "#166534";
+    dbSearchSummary.style.borderColor = "#bbf7d0";
+    dbSearchSummary.textContent = `${riderGroups.size} livreur(s) • ${uniqueDates.size} jour(s) • ${totLiv}/${totC} livrés (${avgRate}%)`;
+
+    dbSearchResults.innerHTML = Array.from(riderGroups.values())
+      .map((grp, gIdx) => {
+        let gTot = 0, gLiv = 0, gAj = 0, gAn = 0;
+        const allParcels = [];
+        grp.days.forEach((d) => {
+          gTot += Number(d.total_colis) || 0;
+          gLiv += Number(d.livree) || 0;
+          gAj += Number(d.ajourne) || 0;
+          gAn += Number(d.annule) || 0;
+          (Array.isArray(d.non_delivered_parcels) ? d.non_delivered_parcels : []).forEach((p) => {
+            allParcels.push({ ...p, _workDate: d.work_date });
+          });
+        });
+        const rate = gTot > 0 ? (gLiv / gTot) * 100 : 0;
+        const rateColor = rate >= 90 ? "#059669" : rate >= 80 ? "#d97706" : "#e11d48";
+        const rateBg = rate >= 90 ? "#ecfdf5" : rate >= 80 ? "#fffbeb" : "#fff1f2";
+        const daysHtml = grp.days
+          .map((d) => {
+            const dRate = d.total_colis > 0 ? ((Number(d.livree) / Number(d.total_colis)) * 100).toFixed(1) : "0.0";
+            return `<div style="display:flex;justify-content:space-between;font-size:10px;color:#475569;padding:2px 0;border-bottom:1px dashed #e2e8f0;">
+              <span>📅 ${escHtml(d.work_date)}${d.tournee_id ? ` (#${escHtml(d.tournee_id)})` : ""}</span>
+              <span><strong>${Number(d.livree) || 0}/${Number(d.total_colis) || 0}</strong> (${dRate}%) • ⏸${Number(d.ajourne) || 0} ❌${Number(d.annule) || 0}</span>
+            </div>`;
+          })
+          .join("");
+        const parcelsHtml =
+          allParcels.length > 0
+            ? allParcels
+                .slice(0, 12)
+                .map((p) => {
+                  const isAnn = p.category === "annule" || /annul|refus/i.test(p.statut || "");
+                  return `<div style="font-size:9.5px;color:${isAnn ? "#9f1239" : "#92400e"};background:${isAnn ? "#fff1f2" : "#fffbeb"};padding:2px 5px;border-radius:4px;margin-top:2px;">
+                    <strong>${escHtml(p.colis)}</strong> (${escHtml(p._workDate)}) • ${escHtml(p.statut)}${p.raisonAnnulation ? ` — ${escHtml(p.raisonAnnulation)}` : ""}
+                  </div>`;
+                })
+                .join("") + (allParcels.length > 12 ? `<div style="font-size:9.5px;color:#64748b;margin-top:2px;">+${allParcels.length - 12} autre(s)... (ouvrir Vue Multi-Jours)</div>` : "")
+            : `<div style="font-size:9.5px;color:#059669;margin-top:3px;">✅ 100% livré sur la période</div>`;
+
+        return `
+          <div style="background:white;padding:6px 8px;border-radius:7px;border:1px solid #e2e8f0;font-size:11px;">
+            <div class="db-rider-toggle" data-idx="${gIdx}" style="display:flex;align-items:center;justify-content:space-between;gap:6px;cursor:pointer;">
+              <div style="min-width:0;flex:1;">
+                <div style="font-weight:700;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">▸ ${escHtml(grp.name)}</div>
+                <div style="font-size:10px;color:#64748b;">${grp.days.length} jour(s) • ✅ ${gLiv}/${gTot} livrés • ⏸ ${gAj} / ❌ ${gAn}</div>
+              </div>
+              <span style="font-weight:700;font-size:10.5px;color:${rateColor};background:${rateBg};padding:2px 6px;border-radius:6px;white-space:nowrap;">${rate.toFixed(1)}%</span>
+            </div>
+            <div id="db-rider-det-${gIdx}" style="display:none;margin-top:5px;padding-top:4px;border-top:1px solid #f1f5f9;">
+              ${daysHtml}
+              <div style="margin-top:4px;">${parcelsHtml}</div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    dbSearchResults.querySelectorAll(".db-rider-toggle").forEach((el) => {
+      el.addEventListener("click", () => {
+        const idx = el.getAttribute("data-idx");
+        const det = document.getElementById(`db-rider-det-${idx}`);
+        if (det) det.style.display = det.style.display === "none" ? "block" : "none";
+      });
+    });
+
+    dbSearchResults.style.display = "flex";
+    dbSearchActions.style.display = "flex";
+  }
+
+  async function runDbSearch() {
+    if (!dbSearchBtn) return;
+    const orig = dbSearchBtn.textContent;
+    dbSearchBtn.disabled = true;
+    dbSearchBtn.textContent = "⏳ Recherche...";
+    try {
+      const filters = {
+        dateFrom: dbDateFromInput?.value || "",
+        dateTo: dbDateToInput?.value || "",
+        riderQuery: dbRiderQueryInput?.value || "",
+        tourneeQuery: dbTourneeQueryInput?.value || "",
+      };
+      const res = await sendSwDbMessage({ action: "dbSearchRiders", filters });
+      if (!res?.ok) {
+        if (dbSearchSummary) {
+          dbSearchSummary.style.display = "block";
+          dbSearchSummary.style.background = "#fef2f2";
+          dbSearchSummary.style.color = "#991b1b";
+          dbSearchSummary.style.borderColor = "#fecaca";
+          dbSearchSummary.textContent = `❌ ${res?.message || "Erreur de recherche"}`;
+        }
+        return;
+      }
+      setDbStatusBadge("ok", "Connecté");
+      lastDbSearchState = {
+        rows: res.rows || [],
+        deliveryBoys: res.deliveryBoys || [],
+        ridersMap: res.ridersMap || {},
+        filters,
+      };
+      renderDbSearchResults(lastDbSearchState.rows);
+    } finally {
+      dbSearchBtn.disabled = false;
+      dbSearchBtn.textContent = orig;
+    }
+  }
+
+  if (dbSearchBtn) dbSearchBtn.addEventListener("click", runDbSearch);
+  [dbRiderQueryInput, dbTourneeQueryInput].forEach((inp) => {
+    if (inp) {
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          runDbSearch();
+        }
+      });
+    }
+  });
+
+  if (dbClearSearchBtn) {
+    dbClearSearchBtn.addEventListener("click", () => {
+      if (dbDateFromInput) dbDateFromInput.value = "";
+      if (dbDateToInput) dbDateToInput.value = "";
+      if (dbRiderQueryInput) dbRiderQueryInput.value = "";
+      if (dbTourneeQueryInput) dbTourneeQueryInput.value = "";
+      lastDbSearchState = { rows: [], deliveryBoys: [], ridersMap: {}, filters: {} };
+      if (dbSearchSummary) dbSearchSummary.style.display = "none";
+      if (dbSearchResults) {
+        dbSearchResults.innerHTML = "";
+        dbSearchResults.style.display = "none";
+      }
+      if (dbSearchActions) dbSearchActions.style.display = "none";
+    });
+  }
+
+  if (dbExportRidersBtn) {
+    dbExportRidersBtn.addEventListener("click", async () => {
+      if (!lastDbSearchState.deliveryBoys || lastDbSearchState.deliveryBoys.length === 0) {
+        alert("Effectuez d'abord une recherche.");
+        return;
+      }
+      const orig = dbExportRidersBtn.textContent;
+      dbExportRidersBtn.disabled = true;
+      dbExportRidersBtn.textContent = "⏳ Export...";
+      try {
+        if (Array.isArray(lastDbSearchState.rows) && lastDbSearchState.rows.length > 0) {
+          await sendSwDbMessage({
+            action: "dbLoadResultsIntoLocal",
+            rows: lastDbSearchState.rows,
+            deliveryBoys: lastDbSearchState.deliveryBoys,
+          });
+        }
+        const uniqueDates = Array.from(
+          new Set(lastDbSearchState.deliveryBoys.map((b) => parseIsoDateOrNull(b.workDate)).filter(Boolean))
+        ).sort();
+        const dateArg = uniqueDates.length === 1 ? uniqueDates[0] : "MULTI";
+        await generateDeliveryExcel(lastDbSearchState.deliveryBoys, dateArg);
+      } finally {
+        dbExportRidersBtn.disabled = false;
+        dbExportRidersBtn.textContent = orig;
+      }
+    });
+  }
+
+  if (dbExportNonDeliveredBtn) {
+    dbExportNonDeliveredBtn.addEventListener("click", async () => {
+      const orig = dbExportNonDeliveredBtn.textContent;
+      dbExportNonDeliveredBtn.disabled = true;
+      dbExportNonDeliveredBtn.textContent = "⏳ Export...";
+      try {
+        let ridersMap = lastDbSearchState.ridersMap;
+        let deliveryBoys = lastDbSearchState.deliveryBoys;
+        let rows = lastDbSearchState.rows;
+        if (!rows || rows.length === 0) {
+          const res = await sendSwDbMessage({
+            action: "dbFetchNonDeliveredParcels",
+            filters: lastDbSearchState.filters,
+          });
+          if (!res?.ok) {
+            alert(`Erreur : ${res?.message || "Impossible de lire les colis depuis Supabase."}`);
+            return;
+          }
+          ridersMap = res.ridersMap || {};
+          deliveryBoys = res.deliveryBoys || [];
+          rows = res.rows || [];
+        }
+        if (!ridersMap || Object.keys(ridersMap).length === 0) {
+          alert("Aucun colis non livré trouvé dans 'marjane' pour ces critères.");
+          return;
+        }
+        const uniqueDates = Array.from(
+          new Set(rows.filter((r) => (r.non_delivered_parcels || []).length > 0).map((r) => parseIsoDateOrNull(r.work_date)).filter(Boolean))
+        ).sort();
+        const targetDate = uniqueDates.length === 1 ? uniqueDates[0] : "MULTI";
+        await buildSleekNonDeliveredWorkbook(ridersMap, deliveryBoys || [], targetDate);
+      } finally {
+        dbExportNonDeliveredBtn.disabled = false;
+        dbExportNonDeliveredBtn.textContent = orig;
+      }
+    });
+  }
+
+  if (dbRestoreLocalBtn) {
+    dbRestoreLocalBtn.addEventListener("click", async () => {
+      if (!lastDbSearchState.rows || lastDbSearchState.rows.length === 0) {
+        alert("Effectuez d'abord une recherche.");
+        return;
+      }
+      const orig = dbRestoreLocalBtn.textContent;
+      dbRestoreLocalBtn.disabled = true;
+      dbRestoreLocalBtn.textContent = "⏳ Chargement...";
+      try {
+        const loadRes = await sendSwDbMessage({
+          action: "dbLoadResultsIntoLocal",
+          rows: lastDbSearchState.rows,
+          deliveryBoys: lastDbSearchState.deliveryBoys,
+        });
+        if (loadRes?.ok) {
+          refreshHistoryDropdown();
+          updateNonDeliveredBadge();
+          alert(`✅ ${(loadRes.restoredDates || []).length} date(s) chargée(s) dans l'historique local !`);
+        } else {
+          alert(`❌ ${loadRes?.message || "Impossible de charger l'historique."}`);
+        }
+      } finally {
+        dbRestoreLocalBtn.disabled = false;
+        dbRestoreLocalBtn.textContent = orig;
       }
     });
   }

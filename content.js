@@ -1210,11 +1210,19 @@ function buildRiderSlaDefenseComment({ totalC, livC, ajourneC, annuleC, retNonRe
 
 async function fetchAiRiderSlaComments(riderPayloads) {
   try {
-    const { gofleet_gemini_api_key = "", gofleet_use_ai_comments = false } = await new Promise((res) => {
-      chrome.storage.local.get({ gofleet_gemini_api_key: "", gofleet_use_ai_comments: false }, res);
+    const { gofleet_gemini_api_key = "", gofleet_use_ai_comments = undefined } = await new Promise((res) => {
+      chrome.storage.local.get({ gofleet_gemini_api_key: "", gofleet_use_ai_comments: undefined }, res);
     });
-    const apiKey = String(gofleet_gemini_api_key || "").trim();
-    if (!gofleet_use_ai_comments || !apiKey || !Array.isArray(riderPayloads) || riderPayloads.length === 0) {
+    let envGemKey = "";
+    try {
+      const dbCfg = await sendDbMessage({ action: "dbGetConfig" });
+      envGemKey = String(dbCfg?.config?.geminiApiKey || "").trim();
+    } catch (_) {}
+
+    const apiKey = String(envGemKey || gofleet_gemini_api_key || "").trim();
+    const isEnabled =
+      typeof gofleet_use_ai_comments === "boolean" ? gofleet_use_ai_comments : Boolean(envGemKey);
+    if (!isEnabled || !apiKey || !Array.isArray(riderPayloads) || riderPayloads.length === 0) {
       return {};
     }
 
@@ -1940,7 +1948,7 @@ function restoreRidersOnPage(saved) {
       <span style="font-size: 26px;">📦</span>
       <div>
         <div style="font-weight: 700; font-size: 15px; letter-spacing: 0.3px;">
-          Historique GoFleet Enhancer restauré
+          Historique GoFleet Enhancer restauré${saved?.fromCloud ? " (☁️ Base Supabase)" : ""}
         </div>
         <div style="font-size: 13px; opacity: 0.9; margin-top: 2px;">
           Date : <strong>${saved.date}</strong> &nbsp;•&nbsp; <strong>${saved.deliveryBoys.length} livreur(s)</strong> sauvegardé(s)
@@ -2018,6 +2026,57 @@ function showEmptyHistoryNotice(dateStr) {
 }
 
 var caissierProcessedDate = null;
+var caissierDbFetchedDates = new Set();
+var caissierDbPendingDates = new Set();
+var dbSyncSignatureMap = new Map();
+
+function sendDbMessage(payload) {
+  return new Promise((resolve) => {
+    try {
+      if (!chrome?.runtime?.sendMessage) return resolve(null);
+      chrome.runtime.sendMessage(payload, (resp) => {
+        if (chrome.runtime?.lastError) return resolve(null);
+        resolve(resp || null);
+      });
+    } catch (_) {
+      resolve(null);
+    }
+  });
+}
+
+function syncCaissierDayToDb(dateIso, deliveryBoys) {
+  if (!dateIso || !Array.isArray(deliveryBoys) || deliveryBoys.length === 0) return;
+  const sig = JSON.stringify(
+    deliveryBoys.map((b) => [
+      b.name,
+      b.tourneeId || "",
+      b.totalColis || 0,
+      b.livree || 0,
+      b.nonLivree || 0,
+      b.ajourne || 0,
+      b.annule || 0,
+      b.retourRecupere || 0,
+      b.retourNonRecupere || 0,
+    ])
+  );
+  if (dbSyncSignatureMap.get(`r:${dateIso}`) === sig) return;
+  dbSyncSignatureMap.set(`r:${dateIso}`, sig);
+  sendDbMessage({ action: "dbSaveRidersDay", dateIso, deliveryBoys, requireAutoSync: true });
+}
+
+function syncNonDeliveredToDb(dateIso, ridersMap) {
+  if (!dateIso || !ridersMap || typeof ridersMap !== "object") return;
+  const entries = Object.entries(ridersMap).filter(([, v]) => v && typeof v === "object" && !v.fromCache);
+  if (entries.length === 0) return;
+  const sig = JSON.stringify(
+    entries.map(([k, v]) => [k, v.tourneeId || "", (v.parcels || []).map((p) => `${p.colis}:${p.statut}`).join(",")])
+  );
+  if (dbSyncSignatureMap.get(`nd:${dateIso}`) === sig) return;
+  dbSyncSignatureMap.set(`nd:${dateIso}`, sig);
+  const cleanPayload = Object.fromEntries(entries);
+  sendDbMessage({ action: "dbSaveNonDelivered", dateIso, ridersMap: cleanPayload, requireAutoSync: true });
+}
+
 function handleCaissierPage() {
   if (!isCaissierPage()) return;
 
@@ -2126,6 +2185,7 @@ function handleCaissierPage() {
             console.log(
               `[GoFleet Enhancer] Sauvegarde automatique : ${deliveryBoys.length} livreurs pour le ${dateFilter}`
             );
+            syncCaissierDayToDb(dateFilter, deliveryBoys);
             if (caissierProcessedDate !== dateFilter) {
               caissierProcessedDate = dateFilter;
               showAutoSaveBadge(deliveryBoys.length, dateFilter);
@@ -2135,16 +2195,39 @@ function handleCaissierPage() {
       );
     }
   } else {
-    // 0 riders returned by server -> Check history for this date!
-    chrome.storage.local.get({ caissier_history: {} }, (res) => {
+    // 0 riders returned by server -> Check local history first, then Supabase cloud archive!
+    chrome.storage.local.get({ caissier_history: {} }, async (res) => {
       const history = res.caissier_history || {};
       const saved = history[dateFilter] || history[rawDateFilter];
       if (saved && saved.deliveryBoys && saved.deliveryBoys.length > 0) {
         console.log(
           `[GoFleet Enhancer] Restauration de ${saved.deliveryBoys.length} livreurs pour le ${dateFilter}`
         );
+        if (!saved.fromCloud) {
+          sendDbMessage({ action: "dbSyncDate", dateIso: dateFilter });
+        }
         restoreRidersOnPage(saved);
-      } else {
+        return;
+      }
+
+      if (!caissierDbFetchedDates.has(dateFilter) && !caissierDbPendingDates.has(dateFilter)) {
+        caissierDbPendingDates.add(dateFilter);
+        const cloudResp = await sendDbMessage({ action: "dbFetchDayForCaissier", dateIso: dateFilter });
+        caissierDbPendingDates.delete(dateFilter);
+        caissierDbFetchedDates.add(dateFilter);
+
+        const stillSameDate = toIsoDateStr(getCaissierDateFilter()) === dateFilter;
+        const liveNow = document.querySelectorAll(
+          ".js-tournee-info-container:not(#gofleet-restored-card):not(#gofleet-history-cards-wrapper .js-tournee-info-container)"
+        ).length;
+        if (stillSameDate && liveNow === 0 && cloudResp?.ok && cloudResp?.found && cloudResp?.saved?.deliveryBoys?.length > 0) {
+          console.log(`[GoFleet Enhancer] Restauration cloud Supabase : ${cloudResp.saved.deliveryBoys.length} livreurs (${dateFilter})`);
+          restoreRidersOnPage(cloudResp.saved);
+          return;
+        }
+      }
+
+      if (!caissierDbPendingDates.has(dateFilter)) {
         showEmptyHistoryNotice(dateFilter);
       }
     });
@@ -2323,6 +2406,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           history[currentDate].deliveryBoys = deliveryBoys;
         }
         await new Promise((res) => chrome.storage.local.set({ deliveryBoys, deliveryBoysDate: currentDate, caissier_history: history }, res));
+        syncCaissierDayToDb(currentDate, deliveryBoys);
         console.log("Delivery data saved (enriched):", deliveryBoys);
         sendResponse({ status: "ok", deliveryBoys, date: currentDate });
       } catch (err) {
@@ -2782,7 +2866,10 @@ function saveNonDeliveredParcelsToStorage(data) {
             gofleet_non_delivered_by_rider: currentMap,
             gofleet_non_delivered_history: historyMap,
           },
-          () => resolve({ saved: true, dateIso: resolvedDateIso, entry: nextForDate })
+          () => {
+            syncNonDeliveredToDb(resolvedDateIso, { [data.livreur]: nextForDate });
+            resolve({ saved: true, dateIso: resolvedDateIso, entry: nextForDate });
+          }
         );
       }
     );
@@ -3093,6 +3180,8 @@ async function fetchAllRidersNonDeliveredParcels(onProgress) {
       res
     );
   });
+
+  syncNonDeliveredToDb(activeDateIso, nextDateMap);
 
   if (usedCacheCount > 0 && usedCacheCount === Object.keys(results).length) {
     Object.defineProperty(results, "__fromCache", { value: true, enumerable: false });

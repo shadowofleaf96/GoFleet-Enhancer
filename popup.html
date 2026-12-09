@@ -481,9 +481,93 @@
                 Mode Local
               </span>
             </div>
+            <div id="geminiEnvNote" style="display: none; font-size: 10.5px; color: #065f46; background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 6px; padding: 4px 7px; font-weight: 600;">
+              🔐 Clé Gemini chargée depuis <code>env.json</code>
+            </div>
             <div id="geminiKeyRow" style="display: none; gap: 6px; align-items: center;">
               <input type="password" id="geminiApiKeyInput" placeholder="Clé API Gemini (AIza...)" style="flex: 1; padding: 5px 8px; border-radius: 6px; border: 1px solid #cbd5e0; font-size: 11.5px; color: #1e293b; background: #f8fafc;" />
               <button type="button" id="saveGeminiKeyBtn" style="padding: 5px 10px; border-radius: 6px; border: none; background: #4f46e5; color: white; font-size: 11px; font-weight: 600; cursor: pointer;">OK</button>
+            </div>
+          </div>
+
+          <!-- Supabase Cloud Database & Search Box -->
+          <div id="supabaseDbBox" style="background: white; padding: 10px 12px; border-radius: 14px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); border: 1px solid #e2e8f0; display: flex; flex-direction: column; gap: 8px;">
+            <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+              <span style="font-size: 12px; font-weight: 700; color: #0f172a; display: flex; align-items: center; gap: 6px;">
+                <i class="fa-solid fa-database" style="color: #10b981;"></i>
+                Base Cloud (marjane)
+              </span>
+              <span id="dbStatusBadge" style="font-size: 10px; background: #f1f5f9; color: #475569; padding: 2px 8px; border-radius: 10px; font-weight: 600;">
+                Non configuré
+              </span>
+            </div>
+
+            <div style="display: flex; gap: 5px;">
+              <button type="button" id="openDbDashboardBtn" style="flex: 1.3; padding: 6px 8px; border-radius: 8px; border: none; background: linear-gradient(135deg, #0f172a, #1e293b); color: #ffffff; font-size: 11px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 5px;" title="Ouvrir la vue détaillée multi-jours">
+                <i class="fa-solid fa-chart-column" style="color: #34d399;"></i>
+                <span>Vue Multi-Jours</span>
+              </button>
+              <button type="button" id="toggleDbSearchBtn" style="flex: 1; padding: 6px 7px; border-radius: 8px; border: 1px solid #cbd5e1; background: #f8fafc; color: #0f172a; font-size: 11px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 4px;">
+                <i class="fa-solid fa-magnifying-glass" style="color: #2563eb;"></i>
+                <span>Rapide</span>
+              </button>
+              <button type="button" id="toggleDbConfigBtn" style="padding: 6px 9px; border-radius: 8px; border: 1px solid #cbd5e1; background: #f8fafc; color: #334155; font-size: 11px; font-weight: 600; cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 4px;" title="Configurer Supabase">
+                <i class="fa-solid fa-gear" style="color: #64748b;"></i>
+              </button>
+            </div>
+
+            <!-- Collapsible Config Panel -->
+            <div id="dbConfigPanel" style="display: none; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px dashed #e2e8f0;">
+              <div id="dbEnvBanner" style="display: none; padding: 6px 8px; border-radius: 6px; background: #ecfdf5; border: 1px solid #a7f3d0; color: #065f46; font-size: 10.5px; font-weight: 600; line-height: 1.35;">
+                🔐 Identifiants chargés depuis <code>env.json</code> (protégé par <code>.gitignore</code>).
+              </div>
+              <div id="dbManualInputsWrap" style="display: flex; flex-direction: column; gap: 6px;">
+                <input type="text" id="supabaseUrlInput" placeholder="URL Supabase (https://xxxx.supabase.co)" style="width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid #cbd5e0; font-size: 11px; color: #1e293b; background: #f8fafc;" />
+                <input type="password" id="supabaseKeyInput" placeholder="Clé API Supabase (anon / publishable)" style="width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid #cbd5e0; font-size: 11px; color: #1e293b; background: #f8fafc;" />
+              </div>
+              <label for="supabaseAutoSyncCheckbox" style="display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 600; color: #334155; cursor: pointer;">
+                <input type="checkbox" id="supabaseAutoSyncCheckbox" checked style="accent-color: #10b981; cursor: pointer;" />
+                <span>Sauvegarde automatique vers la base</span>
+              </label>
+              <div style="display: flex; gap: 5px;">
+                <button type="button" id="saveDbConfigBtn" style="flex: 1; padding: 6px 8px; border-radius: 6px; border: none; background: #059669; color: white; font-size: 11px; font-weight: 600; cursor: pointer;">Tester &amp; Sauvegarder</button>
+                <button type="button" id="copySqlSchemaBtn" style="padding: 6px 8px; border-radius: 6px; border: 1px solid #cbd5e1; background: #f1f5f9; color: #334155; font-size: 11px; font-weight: 600; cursor: pointer;" title="Copier le script SQL de création des tables">📋 SQL</button>
+              </div>
+              <button type="button" id="syncLocalToDbBtn" style="width: 100%; padding: 6px 8px; border-radius: 6px; border: 1px solid #bae6fd; background: #eff6ff; color: #1d4ed8; font-size: 11px; font-weight: 600; cursor: pointer;">
+                ☁️ Envoyer tout l'historique local vers la base
+              </button>
+              <div id="dbConfigFeedback" style="display: none; font-size: 10.5px; line-height: 1.35; padding: 5px 7px; border-radius: 6px;"></div>
+            </div>
+
+            <!-- Collapsible Search / Lookup Panel -->
+            <div id="dbSearchPanel" style="display: none; flex-direction: column; gap: 7px; padding-top: 6px; border-top: 1px dashed #e2e8f0;">
+              <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 5px;">
+                <div>
+                  <label style="font-size: 10px; color: #64748b; font-weight: 600;">Du :</label>
+                  <input type="date" id="dbDateFrom" style="width: 100%; padding: 4px 6px; border-radius: 6px; border: 1px solid #cbd5e0; font-size: 11px; color: #1e293b; background: #f8fafc;" />
+                </div>
+                <div>
+                  <label style="font-size: 10px; color: #64748b; font-weight: 600;">Au :</label>
+                  <input type="date" id="dbDateTo" style="width: 100%; padding: 4px 6px; border-radius: 6px; border: 1px solid #cbd5e0; font-size: 11px; color: #1e293b; background: #f8fafc;" />
+                </div>
+                <input type="text" id="dbRiderQuery" placeholder="Nom livreur..." style="width: 100%; padding: 5px 7px; border-radius: 6px; border: 1px solid #cbd5e0; font-size: 11px; color: #1e293b; background: #f8fafc;" />
+                <input type="text" id="dbTourneeQuery" placeholder="N° tournée..." style="width: 100%; padding: 5px 7px; border-radius: 6px; border: 1px solid #cbd5e0; font-size: 11px; color: #1e293b; background: #f8fafc;" />
+              </div>
+              <div style="display: flex; gap: 5px;">
+                <button type="button" id="dbSearchBtn" style="flex: 1; padding: 6px 10px; border-radius: 6px; border: none; background: #2563eb; color: white; font-size: 11.5px; font-weight: 600; cursor: pointer;">🔍 Chercher</button>
+                <button type="button" id="dbClearSearchBtn" style="padding: 6px 9px; border-radius: 6px; border: 1px solid #cbd5e1; background: #f8fafc; color: #475569; font-size: 11px; font-weight: 600; cursor: pointer;">Effacer</button>
+              </div>
+              <div id="dbSearchSummary" style="display: none; font-size: 10.5px; font-weight: 600; color: #0f172a; background: #f0fdf4; border: 1px solid #bbf7d0; padding: 5px 8px; border-radius: 6px;"></div>
+              <div id="dbSearchResults" style="display: none; flex-direction: column; gap: 4px; max-height: 195px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 8px; padding: 5px; background: #f8fafc;"></div>
+              <div id="dbSearchActions" style="display: none; flex-direction: column; gap: 5px;">
+                <div style="display: flex; gap: 5px;">
+                  <button type="button" id="dbExportRidersBtn" style="flex: 1; padding: 6px 6px; border-radius: 6px; border: none; background: #1d4ed8; color: white; font-size: 10.5px; font-weight: 600; cursor: pointer;">📊 Excel Livreurs</button>
+                  <button type="button" id="dbExportNonDeliveredBtn" style="flex: 1; padding: 6px 6px; border-radius: 6px; border: none; background: #0d9488; color: white; font-size: 10.5px; font-weight: 600; cursor: pointer;">📦 Excel Non Livrés</button>
+                </div>
+                <button type="button" id="dbRestoreLocalBtn" style="width: 100%; padding: 5px 8px; border-radius: 6px; border: 1px solid #cbd5e1; background: white; color: #334155; font-size: 10.5px; font-weight: 600; cursor: pointer;">
+                  💾 Charger ces résultats dans l'historique local
+                </button>
+              </div>
             </div>
           </div>
           <div

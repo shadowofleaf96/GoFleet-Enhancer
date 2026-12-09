@@ -1,3 +1,15 @@
+import {
+  getSupabaseConfig,
+  saveSupabaseConfig,
+  testSupabaseConnection,
+  saveRidersDayToSupabase,
+  saveNonDeliveredToSupabase,
+  searchMarjaneInSupabase,
+  fetchDayArchiveFromSupabase,
+  mapMarjaneRowsToDeliveryBoys,
+  mapMarjaneRowsToNonDeliveredMap,
+} from "./supabase_db.js";
+
 let expeditionData = [];
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -139,9 +151,334 @@ chrome.runtime.onMessage.addListener((request, sender) => {
           gofleet_non_delivered_by_rider: currentMap,
           gofleet_non_delivered_history: historyMap,
         });
+
+        saveNonDeliveredToSupabase(dateIso, { [livreur]: dayMap[livreur] }, { requireAutoSync: true }).catch(() => {});
       }
     );
   }
+});
+
+const SUPABASE_SYNC_SIGNATURES_KEY = "gofleet_supabase_synced_signatures";
+
+function buildArchiveDateSignature(boys, ndMap) {
+  const safeBoys = Array.isArray(boys)
+    ? boys.map((b) => ({
+        name: b?.name || "",
+        tourneeId: b?.tourneeId || "",
+        totalColis: Number(b?.totalColis) || 0,
+        livree: Number(b?.livree) || 0,
+        nonLivree: Number(b?.nonLivree) || 0,
+        ajourne: Number(b?.ajourne) || 0,
+        annule: Number(b?.annule) || 0,
+        retourRecupere: Number(b?.retourRecupere) || 0,
+        retourNonRecupere: Number(b?.retourNonRecupere) || 0,
+      }))
+    : [];
+  const safeNd = {};
+  if (ndMap && typeof ndMap === "object") {
+    for (const [k, v] of Object.entries(ndMap).sort(([a], [b]) => a.localeCompare(b))) {
+      if (!v || typeof v !== "object") continue;
+      const parcels = Array.isArray(v.parcels)
+        ? v.parcels.map((p) => `${p?.code || p?.colis || ""}|${p?.statut || ""}|${p?.edl || ""}|${p?.commentaire || p?.raisonAnnulation || ""}`)
+        : [];
+      safeNd[k] = {
+        name: v.name || v.livreur || "",
+        tourneeId: v.tourneeId || "",
+        parcels,
+      };
+    }
+  }
+  return JSON.stringify({ boys: safeBoys, nd: safeNd });
+}
+
+let activeArchiveSyncPromise = null;
+
+async function syncLocalArchiveToSupabase({ requireAutoSync = false, force = false, targetDates = null } = {}) {
+  if (activeArchiveSyncPromise) {
+    return activeArchiveSyncPromise;
+  }
+
+  activeArchiveSyncPromise = (async () => {
+    try {
+      const cfg = await getSupabaseConfig();
+      if (!cfg.url || !cfg.key) {
+        return { ok: false, skipped: true, reason: "no_config", message: "Configurez d'abord l'URL et la clé API Supabase." };
+      }
+      if (requireAutoSync && cfg.autoSync === false) {
+        return { ok: false, skipped: true, reason: "autosync_disabled" };
+      }
+
+      const stored = await chrome.storage.local.get({
+        caissier_history: {},
+        gofleet_non_delivered_history: {},
+        [SUPABASE_SYNC_SIGNATURES_KEY]: {},
+      });
+      const caissierHist = stored.caissier_history || {};
+      const ndHist = stored.gofleet_non_delivered_history || {};
+      const signatures = { ...(stored[SUPABASE_SYNC_SIGNATURES_KEY] || {}) };
+
+      let dateKeys = Array.from(new Set([...Object.keys(caissierHist), ...Object.keys(ndHist)])).sort();
+      if (Array.isArray(targetDates) && targetDates.length > 0) {
+        const targetSet = new Set(targetDates.map((d) => parseIsoDateOrNull(d)).filter(Boolean));
+        dateKeys = dateKeys.filter((d) => targetSet.has(parseIsoDateOrNull(d)));
+      }
+
+      let syncedDays = 0;
+      let skippedDays = 0;
+      let syncedRiders = 0;
+      let syncedParcels = 0;
+      let failedDays = 0;
+      let signaturesDirty = false;
+
+      for (const dKey of dateKeys) {
+        const iso = parseIsoDateOrNull(dKey);
+        if (!iso) continue;
+        const boys = caissierHist[dKey]?.deliveryBoys || [];
+        const ndMap = ndHist[dKey] || {};
+        if (boys.length === 0 && Object.keys(ndMap).length === 0) continue;
+
+        const sig = buildArchiveDateSignature(boys, ndMap);
+        if (!force && signatures[iso] === sig) {
+          skippedDays++;
+          continue;
+        }
+
+        let touched = false;
+        let hadError = false;
+
+        if (boys.length > 0) {
+          const rRes = await saveRidersDayToSupabase(iso, boys, {
+            ridersMap: ndMap,
+            requireAutoSync: false,
+          });
+          if (rRes.ok) {
+            syncedRiders += rRes.count || 0;
+            syncedParcels += rRes.parcelCount || 0;
+            touched = true;
+          } else {
+            hadError = true;
+          }
+        } else if (Object.keys(ndMap).length > 0) {
+          const cleanNd = {};
+          for (const [k, v] of Object.entries(ndMap)) {
+            if (v && typeof v === "object") cleanNd[k] = { ...v, fromCache: false };
+          }
+          const pRes = await saveNonDeliveredToSupabase(iso, cleanNd, { requireAutoSync: false });
+          if (pRes.ok) {
+            syncedRiders += pRes.count || 0;
+            syncedParcels += pRes.parcelCount || 0;
+            touched = true;
+          } else {
+            hadError = true;
+          }
+        }
+
+        if (touched && !hadError) {
+          syncedDays++;
+          signatures[iso] = sig;
+          signaturesDirty = true;
+        } else if (hadError) {
+          failedDays++;
+        }
+      }
+
+      if (signaturesDirty) {
+        await chrome.storage.local.set({ [SUPABASE_SYNC_SIGNATURES_KEY]: signatures });
+      }
+
+      return { ok: true, syncedDays, skippedDays, syncedRiders, syncedParcels, failedDays };
+    } finally {
+      activeArchiveSyncPromise = null;
+    }
+  })();
+
+  return activeArchiveSyncPromise;
+}
+
+// Async Supabase Database Message Handlers (used by content.js & popup.js)
+chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (!request || typeof request.action !== "string" || !request.action.startsWith("db")) {
+    return false;
+  }
+
+  (async () => {
+    try {
+      switch (request.action) {
+        case "dbGetConfig": {
+          const cfg = await getSupabaseConfig();
+          sendResponse({ ok: true, config: cfg, configured: !!(cfg.url && cfg.key) });
+          return;
+        }
+        case "dbSaveAndTestConfig": {
+          const nextCfg = request.config || {};
+          await saveSupabaseConfig(nextCfg);
+          const effectiveCfg = await getSupabaseConfig();
+          const testRes = await testSupabaseConnection(effectiveCfg);
+          let backfill = null;
+          if (testRes.ok && effectiveCfg.autoSync !== false) {
+            backfill = await syncLocalArchiveToSupabase({ requireAutoSync: true, force: false });
+          }
+          sendResponse({ ...testRes, saved: true, config: effectiveCfg, backfill });
+          return;
+        }
+        case "dbTestConnection": {
+          const testRes = await testSupabaseConnection(request.config || null);
+          sendResponse(testRes);
+          return;
+        }
+        case "dbSaveRidersDay": {
+          const res = await saveRidersDayToSupabase(request.dateIso, request.deliveryBoys, {
+            requireAutoSync: request.requireAutoSync !== false,
+          });
+          sendResponse(res);
+          return;
+        }
+        case "dbSaveNonDelivered": {
+          const res = await saveNonDeliveredToSupabase(request.dateIso, request.ridersMap, {
+            requireAutoSync: request.requireAutoSync !== false,
+          });
+          sendResponse(res);
+          return;
+        }
+        case "dbSyncAllLocalHistory": {
+          const syncRes = await syncLocalArchiveToSupabase({ requireAutoSync: false, force: true });
+          sendResponse(syncRes);
+          return;
+        }
+        case "dbAutoBackfillArchive": {
+          const syncRes = await syncLocalArchiveToSupabase({ requireAutoSync: true, force: false });
+          sendResponse(syncRes);
+          return;
+        }
+        case "dbSyncDate": {
+          const syncRes = await syncLocalArchiveToSupabase({
+            requireAutoSync: true,
+            force: false,
+            targetDates: request.dateIso ? [request.dateIso] : null,
+          });
+          sendResponse(syncRes);
+          return;
+        }
+        case "dbSearchRiders": {
+          const rows = await searchMarjaneInSupabase(request.filters || {});
+          const deliveryBoys = mapMarjaneRowsToDeliveryBoys(rows);
+          const ridersMap = mapMarjaneRowsToNonDeliveredMap(rows);
+          sendResponse({ ok: true, rows, deliveryBoys, ridersMap });
+          return;
+        }
+        case "dbFetchNonDeliveredParcels": {
+          const rows = await searchMarjaneInSupabase(request.filters || {});
+          const ridersMap = mapMarjaneRowsToNonDeliveredMap(rows);
+          const deliveryBoys = mapMarjaneRowsToDeliveryBoys(rows);
+          sendResponse({ ok: true, rows, ridersMap, deliveryBoys });
+          return;
+        }
+        case "dbFetchDayForCaissier": {
+          const dateIso = parseIsoDateOrNull(request.dateIso);
+          if (!dateIso) {
+            sendResponse({ ok: true, found: false });
+            return;
+          }
+          const arch = await fetchDayArchiveFromSupabase(dateIso);
+          if (!arch.found) {
+            sendResponse({ ok: true, found: false });
+            return;
+          }
+          const existing = await chrome.storage.local.get({
+            caissier_history: {},
+            gofleet_non_delivered_history: {},
+          });
+          const nextCaissier = { ...(existing.caissier_history || {}) };
+          if (arch.deliveryBoys.length > 0) {
+            nextCaissier[dateIso] = {
+              date: dateIso,
+              updatedAt: new Date().toISOString(),
+              deliveryBoys: arch.deliveryBoys,
+              cardsHtml: nextCaissier[dateIso]?.cardsHtml || [],
+              fromCloud: true,
+            };
+          }
+          const nextNdHist = { ...(existing.gofleet_non_delivered_history || {}) };
+          if (Object.keys(arch.nonDeliveredMap || {}).length > 0) {
+            nextNdHist[dateIso] = {
+              ...(nextNdHist[dateIso] || {}),
+              ...arch.nonDeliveredMap,
+            };
+          }
+          await chrome.storage.local.set({
+            caissier_history: nextCaissier,
+            gofleet_non_delivered_history: nextNdHist,
+          });
+          sendResponse({
+            ok: true,
+            found: true,
+            dateIso,
+            saved: nextCaissier[dateIso] || null,
+            nonDeliveredMap: arch.nonDeliveredMap,
+          });
+          return;
+        }
+        case "dbLoadResultsIntoLocal": {
+          const rows = Array.isArray(request.rows) ? request.rows : [];
+          const boys =
+            rows.length > 0
+              ? mapMarjaneRowsToDeliveryBoys(rows)
+              : Array.isArray(request.deliveryBoys)
+                ? request.deliveryBoys
+                : [];
+          const existing = await chrome.storage.local.get({
+            caissier_history: {},
+            gofleet_non_delivered_history: {},
+          });
+          const nextCaissier = { ...(existing.caissier_history || {}) };
+          const nextNdHist = { ...(existing.gofleet_non_delivered_history || {}) };
+
+          const boysByDate = new Map();
+          boys.forEach((b) => {
+            const d = parseIsoDateOrNull(b.workDate);
+            if (!d) return;
+            if (!boysByDate.has(d)) boysByDate.set(d, []);
+            boysByDate.get(d).push(b);
+          });
+          for (const [d, list] of boysByDate.entries()) {
+            const existingDay = nextCaissier[d]?.deliveryBoys || [];
+            const mergedMap = new Map();
+            existingDay.forEach((b) => mergedMap.set(`${b.name.toLowerCase()}::${b.tourneeId || "NONE"}`, b));
+            list.forEach((b) => mergedMap.set(`${b.name.toLowerCase()}::${b.tourneeId || "NONE"}`, b));
+            nextCaissier[d] = {
+              date: d,
+              updatedAt: new Date().toISOString(),
+              deliveryBoys: Array.from(mergedMap.values()),
+              cardsHtml: nextCaissier[d]?.cardsHtml || [],
+              fromCloud: true,
+            };
+
+            // Also rebuild nonDeliveredMap for date d from nonDeliveredParcels on rows
+            const dayRows = rows.filter((r) => parseIsoDateOrNull(r.work_date) === d);
+            if (dayRows.length > 0) {
+              const dNdMap = mapMarjaneRowsToNonDeliveredMap(dayRows);
+              if (Object.keys(dNdMap).length > 0) {
+                nextNdHist[d] = { ...(nextNdHist[d] || {}), ...dNdMap };
+              }
+            }
+          }
+
+          await chrome.storage.local.set({
+            caissier_history: nextCaissier,
+            gofleet_non_delivered_history: nextNdHist,
+          });
+          sendResponse({ ok: true, restoredDates: Array.from(boysByDate.keys()).sort() });
+          return;
+        }
+        default:
+          sendResponse({ ok: false, message: `Action DB inconnue: ${request.action}` });
+      }
+    } catch (err) {
+      sendResponse({ ok: false, message: err?.message || String(err) });
+    }
+  })();
+
+  return true;
 });
 
 // One-time test data seed from test-seed-data.json when extension storage is empty
@@ -290,6 +627,7 @@ async function sanitizeStorageCrossDayPollution() {
 async function initServiceWorkerStorage() {
   await seedExtensionTestDataIfNeeded();
   await sanitizeStorageCrossDayPollution();
+  await syncLocalArchiveToSupabase({ requireAutoSync: true, force: false }).catch(() => {});
 }
 
 chrome.runtime.onInstalled.addListener(() => {
