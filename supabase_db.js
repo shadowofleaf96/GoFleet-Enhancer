@@ -275,8 +275,11 @@ export function buildMarjaneRows(workDate, deliveryBoys, ridersMap = null) {
 
     const tKey = normalizeTourneeKey(boy.tourneeId);
     const totalColis = Number(boy.totalColis) || 0;
-    const livree = Number(boy.livree) || 0;
+    let livree = Number(boy.livree) || 0;
     const nonLivree = Number(boy.nonLivree) || 0;
+    if (totalColis > 0 && nonLivree > 0 && livree + nonLivree > totalColis) {
+      livree = Math.max(0, totalColis - nonLivree);
+    }
     const hasExplicitCounts = typeof boy.ajourne === "number" && typeof boy.annule === "number";
 
     let ajourne = nonLivree === 0 ? 0 : Number(boy.ajourne) || 0;
@@ -976,6 +979,9 @@ export async function deduplicateMarjaneInSupabase() {
       }
     }
     const maxNonLiv = Math.max(Number(winner.non_livree) || 0, mergedParcels.length, aj + an);
+    if (maxTotal > 0 && maxNonLiv > 0 && maxLivree + maxNonLiv > maxTotal) {
+      maxLivree = Math.max(0, maxTotal - maxNonLiv);
+    }
     const rate = maxTotal > 0 ? Number(((maxLivree / maxTotal) * 100).toFixed(2)) : 0;
 
     return {
@@ -1146,10 +1152,37 @@ export async function deduplicateMarjaneInSupabase() {
     mergedGroups++;
   }
 
+  // Pass 3: Repair any surviving row where livree + non_livree > total_colis
+  // (e.g. stale livree=9 alongside 11 extracted non-delivered parcels on total_colis=18 -> livree=7, 38.89%)
+  let repairedRows = 0;
+  for (const r of rows) {
+    if (deletedKeys.has(rowIdentity(r))) continue;
+    const tC = Number(r.total_colis) || 0;
+    const pLen = Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels.length : 0;
+    const nC = Math.max(Number(r.non_livree) || 0, pLen);
+    const lC = Number(r.livree) || 0;
+    if (tC > 0 && nC > 0 && lC + nC > tC) {
+      const fixedLivree = Math.max(0, tC - nC);
+      const fixedRate = Number(((fixedLivree / tC) * 100).toFixed(2));
+      await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(r)}`, {
+        method: "PATCH",
+        headers: { Prefer: "return=minimal" },
+        body: JSON.stringify({
+          livree: fixedLivree,
+          non_livree: nC,
+          delivery_rate: fixedRate,
+          updated_at: new Date().toISOString(),
+        }),
+      });
+      repairedRows++;
+    }
+  }
+
   return {
     ok: true,
     scannedRows: rows.length,
     mergedGroups,
     deletedDuplicates,
+    repairedRows,
   };
 }

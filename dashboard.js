@@ -259,7 +259,6 @@ document.addEventListener("DOMContentLoaded", async () => {
       const rKey = String(r.rider_key || rName).toLowerCase().replace(/\s+/g, " ").trim();
 
       const tC = Number(r.total_colis) || 0;
-      const lC = Number(r.livree) || 0;
       const rawNonLiv = Number(r.non_livree) || 0;
       const rrC = Number(r.retour_recupere) || 0;
       const rnC = Number(r.retour_non_recupere) || 0;
@@ -279,6 +278,10 @@ document.addEventListener("DOMContentLoaded", async () => {
       }
 
       const nC = Math.max(rawNonLiv, ajC + anC, parcels.length);
+      let lC = Number(r.livree) || 0;
+      if (tC > 0 && nC > 0 && lC + nC > tC) {
+        lC = Math.max(0, tC - nC);
+      }
       const rowUnclass = Math.max(0, nC - (ajC + anC));
       if (nC > 0 && parcels.length === 0) {
         missingDetailsRowsCount++;
@@ -1218,7 +1221,11 @@ document.addEventListener("DOMContentLoaded", async () => {
           .slice()
           .sort((aRow, bRow) => String(bRow.work_date).localeCompare(String(aRow.work_date)))
           .map((d) => {
-            const dr = d.total_colis > 0 ? ((Number(d.livree) / Number(d.total_colis)) * 100).toFixed(1) : "0.0";
+            const dTot = Number(d.total_colis) || 0;
+            const dNon = Math.max(Number(d.non_livree) || 0, Array.isArray(d.non_delivered_parcels) ? d.non_delivered_parcels.length : 0);
+            let dLiv = Number(d.livree) || 0;
+            if (dTot > 0 && dNon > 0 && dLiv + dNon > dTot) dLiv = Math.max(0, dTot - dNon);
+            const dr = dTot > 0 ? ((dLiv / dTot) * 100).toFixed(1) : "0.0";
             const drCol = Number(dr) >= 80 ? "#059669" : "#e11d48";
             const dAj = typeof d._resolvedAj === "number" ? d._resolvedAj : (Number(d.ajourne) || 0);
             const dAn = typeof d._resolvedAn === "number" ? d._resolvedAn : (Number(d.annule) || 0);
@@ -1227,8 +1234,8 @@ document.addEventListener("DOMContentLoaded", async () => {
               <tr>
                 <td><strong>${escHtml(formatFrDay(d.work_date))}</strong></td>
                 <td class="num">${escHtml(d.tournee_id || "-")}</td>
-                <td class="num"><strong>${Number(d.total_colis) || 0}</strong></td>
-                <td class="num" style="color:#059669;font-weight:700;">${Number(d.livree) || 0}</td>
+                <td class="num"><strong>${dTot}</strong></td>
+                <td class="num" style="color:#059669;font-weight:700;">${dLiv}</td>
                 <td class="num" style="color:#b45309;font-weight:700;">${dAj}${dUnclass > 0 ? ` <span style="font-size:10px;color:#64748b;" title="${dUnclass} non classé(s)">(+${dUnclass}?)</span>` : ""}</td>
                 <td class="num" style="color:#e11d48;font-weight:700;">${dAn}</td>
                 <td class="num">${Number(d.retour_recupere) || 0} / ${Number(d.retour_non_recupere) || 0}</td>
@@ -1382,8 +1389,12 @@ document.addEventListener("DOMContentLoaded", async () => {
         let dTot = 0, dLiv = 0, dAj = 0, dAn = 0;
         dayRows.forEach((r) => {
           const { aj, an } = resolveRowCounts(r);
-          dTot += Number(r.total_colis) || 0;
-          dLiv += Number(r.livree) || 0;
+          const rTot = Number(r.total_colis) || 0;
+          const rNon = Math.max(Number(r.non_livree) || 0, Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels.length : 0);
+          let rLiv = Number(r.livree) || 0;
+          if (rTot > 0 && rNon > 0 && rLiv + rNon > rTot) rLiv = Math.max(0, rTot - rNon);
+          dTot += rTot;
+          dLiv += rLiv;
           dAj += aj;
           dAn += an;
         });
@@ -1391,7 +1402,11 @@ document.addEventListener("DOMContentLoaded", async () => {
 
         const rowsHtml = dayRows
           .map((r, idx) => {
-            const rr = r.total_colis > 0 ? ((Number(r.livree) / Number(r.total_colis)) * 100).toFixed(1) : "0.0";
+            const rTot = Number(r.total_colis) || 0;
+            const rNon = Math.max(Number(r.non_livree) || 0, Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels.length : 0);
+            let rLiv = Number(r.livree) || 0;
+            if (rTot > 0 && rNon > 0 && rLiv + rNon > rTot) rLiv = Math.max(0, rTot - rNon);
+            const rr = rTot > 0 ? ((rLiv / rTot) * 100).toFixed(1) : "0.0";
             const { aj, an, parcels } = resolveRowCounts(r);
             const uid = `day_${dateIso}_${idx}`;
             const parcelChips = parcels.length > 0
@@ -1404,8 +1419,8 @@ document.addEventListener("DOMContentLoaded", async () => {
               <tr>
                 <td><strong>${escHtml(r.rider_name)}</strong></td>
                 <td class="num">${escHtml(r.tournee_id || "-")}</td>
-                <td class="num"><strong>${Number(r.total_colis) || 0}</strong></td>
-                <td class="num" style="color:#059669;font-weight:700;">${Number(r.livree) || 0}</td>
+                <td class="num"><strong>${rTot}</strong></td>
+                <td class="num" style="color:#059669;font-weight:700;">${rLiv}</td>
                 <td class="num" style="color:#b45309;font-weight:700;">${aj}</td>
                 <td class="num" style="color:#e11d48;font-weight:700;">${an}</td>
                 <td class="num" style="font-weight:700;color:${Number(rr) >= 80 ? "#059669" : "#e11d48"};">${rr}%</td>
@@ -2120,8 +2135,12 @@ document.addEventListener("DOMContentLoaded", async () => {
         }
         const agg = byRider.get(key);
         if (r.work_date) agg.datesSet.add(r.work_date);
-        agg.total_colis += Number(r.total_colis) || 0;
-        agg.livree += Number(r.livree) || 0;
+        const rTot = Number(r.total_colis) || 0;
+        const rNon = Math.max(Number(r.non_livree) || 0, Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels.length : 0);
+        let rLiv = Number(r.livree) || 0;
+        if (rTot > 0 && rNon > 0 && rLiv + rNon > rTot) rLiv = Math.max(0, rTot - rNon);
+        agg.total_colis += rTot;
+        agg.livree += rLiv;
         agg.ajourne += Number(r.ajourne) || 0;
         agg.annule += Number(r.annule) || 0;
         agg.retour_recupere += Number(r.retour_recupere) || 0;
