@@ -37,8 +37,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   const statusNotice = document.getElementById("statusNotice");
   const contentContainer = document.getElementById("contentContainer");
 
+  const singleDateInput = document.getElementById("singleDate");
   const dateFromInput = document.getElementById("dateFrom");
   const dateToInput = document.getElementById("dateTo");
+  const dedupeDbBtn = document.getElementById("dedupeDbBtn");
   const riderInput = document.getElementById("riderInput");
   const tourneeInput = document.getElementById("tourneeInput");
   const parcelInput = document.getElementById("parcelInput");
@@ -69,6 +71,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     ridersMap: {},
     envGeminiKey: "",
     geminiSource: "none",
+    loadSeq: 0,
+    aiSeq: 0,
     lastAiDatasetSig: "",
     lastAnalytics: null,
     lastAiReport: null,
@@ -103,16 +107,35 @@ document.addEventListener("DOMContentLoaded", async () => {
     statusNotice.textContent = text;
   }
 
+  function syncSingleDateField() {
+    if (!singleDateInput) return;
+    if (dateFromInput.value && dateFromInput.value === dateToInput.value) {
+      singleDateInput.value = dateFromInput.value;
+    } else {
+      singleDateInput.value = "";
+    }
+  }
+
   // Apply URL query parameters if opened from Popup
   const qs = new URLSearchParams(window.location.search);
   const hasExplicitDates = qs.has("dateFrom") || qs.has("dateTo");
   if (hasExplicitDates) {
     dateFromInput.value = qs.get("dateFrom") || "";
     dateToInput.value = qs.get("dateTo") || "";
-    presetBtns.forEach((b) => b.classList.remove("active"));
+    syncSingleDateField();
+    const todayIso = localIsoOffset(0);
+    const yestIso = localIsoOffset(-1);
+    presetBtns.forEach((b) =>
+      b.classList.toggle(
+        "active",
+        (dateFromInput.value === dateToInput.value && dateFromInput.value === todayIso && b.dataset.days === "TODAY") ||
+          (dateFromInput.value === dateToInput.value && dateFromInput.value === yestIso && b.dataset.days === "YESTERDAY")
+      )
+    );
   } else {
     dateFromInput.value = localIsoOffset(-14);
     dateToInput.value = localIsoOffset(0);
+    syncSingleDateField();
   }
   if (qs.get("rider")) riderInput.value = qs.get("rider");
   if (qs.get("tournee")) tourneeInput.value = qs.get("tournee");
@@ -122,11 +145,20 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (daysVal === "ALL") {
       dateFromInput.value = "";
       dateToInput.value = "";
+    } else if (daysVal === "TODAY") {
+      const todayIso = localIsoOffset(0);
+      dateFromInput.value = todayIso;
+      dateToInput.value = todayIso;
+    } else if (daysVal === "YESTERDAY") {
+      const yestIso = localIsoOffset(-1);
+      dateFromInput.value = yestIso;
+      dateToInput.value = yestIso;
     } else {
       const n = Number(daysVal) || 14;
       dateFromInput.value = localIsoOffset(-n);
       dateToInput.value = localIsoOffset(0);
     }
+    syncSingleDateField();
     loadFromDatabase();
   }
 
@@ -172,30 +204,98 @@ document.addEventListener("DOMContentLoaded", async () => {
       return null;
     };
 
+    const isPlaceholderRiderName = (name) => {
+      const s = String(name || "").replace(/\s+/g, " ").trim();
+      if (!s) return true;
+      return /^(?:n[°o]?\s*tourn[eé]+e?(?:\s*[:#-]?\s*\S.*)?|tourn[eé]+e?\s*[:#-]?\s*\d+.*|livreur[_\s-]*(?:inconnu|tournee|\d+).*|#?\d{4,})$/i.test(s);
+    };
+
+    // Track which (work_date, rider_key) pairs have at least one real tournee_key
+    // and which (work_date, tournee_key) pairs already have a real (non-placeholder) rider name
+    const hasRealTourneeByDateRider = new Set();
+    const hasRealRiderByDateTournee = new Set();
     (rows || []).forEach((r) => {
+      if (!r) return;
       const wDate = r.work_date || "";
       const rName = String(r.rider_name || "Livreur").replace(/\s+/g, " ").trim();
-      const rKey = String(r.rider_key || rName).toLowerCase().trim();
+      const rKey = String(r.rider_key || rName).toLowerCase().replace(/\s+/g, " ").trim();
+      const tKey = String(r.tournee_key || r.tournee_id || "NONE").trim() || "NONE";
+      if (tKey !== "NONE") {
+        hasRealTourneeByDateRider.add(`${wDate}::${rKey}`);
+        if (!isPlaceholderRiderName(rName)) {
+          hasRealRiderByDateTournee.add(`${wDate}::${tKey}`);
+        }
+      }
+    });
+
+    // Deduplicate incoming DB rows defensively by (work_date, rider_key, tournee_key),
+    // dropping 'NONE' placeholder rows and "N° Tournee : ..." placeholder rows when a real row exists
+    const uniqueRowsMap = new Map();
+    (rows || []).forEach((r) => {
+      if (!r) return;
+      const wDate = r.work_date || "";
+      const rName = String(r.rider_name || "Livreur").replace(/\s+/g, " ").trim();
+      const rKey = String(r.rider_key || rName).toLowerCase().replace(/\s+/g, " ").trim();
+      const tKey = String(r.tournee_key || r.tournee_id || "NONE").trim() || "NONE";
+      if (tKey === "NONE" && hasRealTourneeByDateRider.has(`${wDate}::${rKey}`)) {
+        return;
+      }
+      if (tKey !== "NONE" && isPlaceholderRiderName(rName) && hasRealRiderByDateTournee.has(`${wDate}::${tKey}`)) {
+        return;
+      }
+      const dk = `${wDate}::${rKey}::${tKey}`;
+      const prev = uniqueRowsMap.get(dk);
+      if (!prev || String(r.updated_at || "") >= String(prev.updated_at || "")) {
+        uniqueRowsMap.set(dk, r);
+      }
+    });
+
+    let unclassifiedTotal = 0;
+    let missingDetailsRowsCount = 0;
+
+    Array.from(uniqueRowsMap.values()).forEach((r) => {
+      const wDate = r.work_date || "";
+      const rName = String(r.rider_name || "Livreur").replace(/\s+/g, " ").trim();
+      const rKey = String(r.rider_key || rName).toLowerCase().replace(/\s+/g, " ").trim();
 
       const tC = Number(r.total_colis) || 0;
       const lC = Number(r.livree) || 0;
-      const nC = Number(r.non_livree) || 0;
-      const ajC = Number(r.ajourne) || 0;
-      const anC = Number(r.annule) || 0;
+      const rawNonLiv = Number(r.non_livree) || 0;
       const rrC = Number(r.retour_recupere) || 0;
       const rnC = Number(r.retour_non_recupere) || 0;
+      const parcels = Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels : [];
+
+      let ajC = Number(r.ajourne) || 0;
+      let anC = Number(r.annule) || 0;
+      if (parcels.length > 0 && ((ajC === 0 && anC === 0) || (rawNonLiv > 0 && parcels.length >= ajC + anC))) {
+        let pa = 0;
+        let pc = 0;
+        parcels.forEach((p) => {
+          if (classifyParcel(p) === "annule") pc++;
+          else pa++;
+        });
+        ajC = pa;
+        anC = pc;
+      }
+
+      const nC = Math.max(rawNonLiv, ajC + anC, parcels.length);
+      const rowUnclass = Math.max(0, nC - (ajC + anC));
+      if (nC > 0 && parcels.length === 0) {
+        missingDetailsRowsCount++;
+      }
 
       total += tC;
       livree += lC;
       nonLivree += nC;
       ajourne += ajC;
       annule += anC;
+      unclassifiedTotal += rowUnclass;
       retRec += rrC;
       retNon += rnC;
 
       if (wDate) {
         if (!datesMap.has(wDate)) {
-          datesMap.set(wDate, { date: wDate, total: 0, livree: 0, nonLivree: 0, ajourne: 0, annule: 0, retRec: 0, retNon: 0, riders: new Set() });
+          datesMap.set(wDate, { date: wDate, total: 0, livree: 0, nonLivree: 0, ajourne: 0, annule: 0, unclassified: 0, retRec: 0, retNon: 0, riders: new Set() });
         }
         const dAgg = datesMap.get(wDate);
         dAgg.total += tC;
@@ -203,6 +303,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         dAgg.nonLivree += nC;
         dAgg.ajourne += ajC;
         dAgg.annule += anC;
+        dAgg.unclassified += rowUnclass;
         dAgg.retRec += rrC;
         dAgg.retNon += rnC;
         if (rKey) dAgg.riders.add(rKey);
@@ -220,6 +321,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           nonLivree: 0,
           ajourne: 0,
           annule: 0,
+          unclassified: 0,
           retRec: 0,
           retNon: 0,
           clientOutOfControl: 0,
@@ -227,13 +329,14 @@ document.addEventListener("DOMContentLoaded", async () => {
         });
       }
       const rAgg = ridersMap.get(rKey);
-      rAgg.days.push(r);
+      rAgg.days.push({ ...r, _resolvedAj: ajC, _resolvedAn: anC, _resolvedNonLiv: nC, _resolvedUnclass: rowUnclass });
       if (r.tournee_id) rAgg.tournees.add(String(r.tournee_id));
       rAgg.total += tC;
       rAgg.livree += lC;
       rAgg.nonLivree += nC;
       rAgg.ajourne += ajC;
       rAgg.annule += anC;
+      rAgg.unclassified += rowUnclass;
       rAgg.retRec += rrC;
       rAgg.retNon += rnC;
       if (wDate) {
@@ -243,7 +346,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         rAgg.dayRateByDate.set(wDate, curDay);
       }
 
-      const parcels = Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels : [];
+      let rowClientCount = 0;
       parcels.forEach((p) => {
         const cat = classifyParcel(p);
         const rawStatut = String(p?.statut || (cat === "annule" ? "Annulé" : "Ajourné")).replace(/\s+/g, " ").trim();
@@ -252,8 +355,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         const codeStr = String(p?.colis || "").trim();
         if (codeStr) codeCounts.set(codeStr, (codeCounts.get(codeStr) || 0) + 1);
         if (cat === "annule" && isClientOutOfControl(p)) {
-          clientAnnulTotal++;
-          rAgg.clientOutOfControl++;
+          rowClientCount++;
         }
 
         const item = {
@@ -270,7 +372,6 @@ document.addEventListener("DOMContentLoaded", async () => {
         allParcels.push(item);
         rAgg.parcels.push(item);
 
-        // Status aggregation
         const stKey = rawStatut || (cat === "annule" ? "Annulé" : "Ajourné");
         if (!statusMap.has(stKey)) {
           statusMap.set(stKey, { key: stKey, cat, count: 0, riders: new Set(), parcels: [] });
@@ -280,7 +381,6 @@ document.addEventListener("DOMContentLoaded", async () => {
         stEntry.riders.add(rName);
         stEntry.parcels.push(item);
 
-        // Motif / EDL aggregation
         const motifLabel = rawMotif || rawStatut || "Non spécifié";
         const mKey = `${cat}::${motifLabel}`;
         if (!motifMap.has(mKey)) {
@@ -291,6 +391,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         mEntry.riders.add(rName);
         mEntry.parcels.push(item);
       });
+
+      const cappedClient = Math.min(nC, rowClientCount);
+      clientAnnulTotal += cappedClient;
+      rAgg.clientOutOfControl += cappedClient;
     });
 
     allParcels.forEach((p) => {
@@ -303,15 +407,15 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     const riderList = Array.from(ridersMap.values()).map((g) => {
       const rate = g.total > 0 ? (g.livree / g.total) * 100 : 0;
-      const denomCorr = Math.max(0, g.total - g.clientOutOfControl);
-      const correctedRate = denomCorr > 0 ? (g.livree / denomCorr) * 100 : rate;
+      const denomCorr = Math.max(g.livree, g.total - g.clientOutOfControl);
+      const correctedRate = denomCorr > 0 ? Math.min(100, (g.livree / denomCorr) * 100) : rate;
       const neededFor80 = Math.max(0, Math.ceil(g.total * 0.8) - g.livree);
       return { ...g, rate, correctedRate, neededFor80 };
     });
 
     const rate = total > 0 ? (livree / total) * 100 : 0;
-    const correctedDenom = Math.max(0, total - clientAnnulTotal);
-    const correctedRate = correctedDenom > 0 ? (livree / correctedDenom) * 100 : rate;
+    const correctedDenom = Math.max(livree, total - clientAnnulTotal);
+    const correctedRate = correctedDenom > 0 ? Math.min(100, (livree / correctedDenom) * 100) : rate;
 
     const statusList = Array.from(statusMap.values()).sort((a, b) => b.count - a.count);
     const motifList = Array.from(motifMap.values()).sort((a, b) => b.count - a.count);
@@ -329,6 +433,8 @@ document.addEventListener("DOMContentLoaded", async () => {
       nonLivree: Math.max(nonLivree, ajourne + annule),
       ajourne,
       annule,
+      unclassifiedNonDelivered: unclassifiedTotal,
+      missingDetailsRowsCount,
       retRec,
       retNon,
       rate,
@@ -348,14 +454,17 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   function updateKpis(analytics) {
-    const { dailySeries, riderList, total, livree, nonLivree, ajourne, annule, retRec, retNon, rate, correctedRate, clientAnnulTotal } = analytics;
+    const { dailySeries, riderList, total, livree, nonLivree, ajourne, annule, unclassifiedNonDelivered, retRec, retNon, rate, correctedRate, clientAnnulTotal } = analytics;
     document.getElementById("kpiDays").textContent = `${dailySeries.length} jour(s)`;
     document.getElementById("kpiRidersCount").textContent = `${riderList.length} livreur(s) • ${state.rows.length} tournée(s)`;
     document.getElementById("kpiTotal").textContent = total.toLocaleString("fr-FR");
     document.getElementById("kpiDelivered").textContent = livree.toLocaleString("fr-FR");
     document.getElementById("kpiRetours").textContent = `Retours récupérés : ${retRec} • Non récup. : ${retNon}`;
     document.getElementById("kpiNonDelivered").textContent = nonLivree.toLocaleString("fr-FR");
-    document.getElementById("kpiAjAnnSplit").textContent = `${ajourne} ajourné(s) • ${annule} annulé(s)`;
+    document.getElementById("kpiAjAnnSplit").textContent =
+      unclassifiedNonDelivered > 0
+        ? `${ajourne} aj. • ${annule} ann. • ${unclassifiedNonDelivered} sans détail`
+        : `${ajourne} ajourné(s) • ${annule} annulé(s)`;
     const kpiRate = document.getElementById("kpiRate");
     kpiRate.textContent = `${rate.toFixed(1)}%`;
     kpiRate.style.color = total === 0 ? "#64748b" : rate >= 80 ? "#059669" : "#e11d48";
@@ -448,19 +557,19 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   function renderStatusDonutSvg(analytics) {
-    const { total, livree, ajourne, annule, rate } = analytics;
+    const { total, livree, ajourne, annule, unclassifiedNonDelivered, rate } = analytics;
     if (total === 0) {
       return `<div style="padding:26px;text-align:center;color:#94a3b8;font-size:12.5px;">Aucune donnée disponible.</div>`;
     }
     const radius = 58;
     const circ = 2 * Math.PI * radius;
-    const other = Math.max(0, total - livree - ajourne - annule);
+    const unclass = Math.max(0, unclassifiedNonDelivered || (total - livree - ajourne - annule));
     const segments = [
       { label: "Livrés", val: livree, color: "#10b981", pct: (livree / total) * 100 },
       { label: "Ajournés", val: ajourne, color: "#f59e0b", pct: (ajourne / total) * 100 },
       { label: "Annulés / Refus", val: annule, color: "#ef4444", pct: (annule / total) * 100 },
     ];
-    if (other > 0) segments.push({ label: "Autres / En cours", val: other, color: "#94a3b8", pct: (other / total) * 100 });
+    if (unclass > 0) segments.push({ label: "Non détaillés", val: unclass, color: "#94a3b8", pct: (unclass / total) * 100 });
 
     let offsetAcc = 0;
     const circlesSvg = segments
@@ -1023,8 +1132,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
-  function renderParcelTable(parcels) {
+  function renderParcelTable(parcels, expectedNonLivree = 0) {
     if (!parcels || parcels.length === 0) {
+      if (expectedNonLivree > 0) {
+        return `<div style="padding:14px;background:#fffbeb;border:1px solid #fde68a;border-radius:8px;color:#92400e;font-weight:600;font-size:12.5px;">⚠️ ${expectedNonLivree} colis non livré(s) enregistré(s) sur Caissier — détail des codes colis non encore extrait pour cette journée.</div>`;
+      }
       return `<div style="padding:14px;background:#f0fdf4;border:1px solid #bbf7d0;border-radius:8px;color:#065f46;font-weight:600;font-size:12.5px;">🎉 100% des colis assignés ont été livrés sur cette sélection — aucun échec ou annulation.</div>`;
     }
     const rowsHtml = parcels
@@ -1062,52 +1174,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     `;
   }
 
-  function renderByRider() {
-    const groups = new Map();
-    state.rows.forEach((r) => {
-      const k = r.rider_key || String(r.rider_name || "").toLowerCase().trim();
-      if (!groups.has(k)) {
-        groups.set(k, {
-          key: k,
-          name: r.rider_name,
-          days: [],
-          tournees: new Set(),
-          total: 0,
-          livree: 0,
-          nonLivree: 0,
-          ajourne: 0,
-          annule: 0,
-          retRec: 0,
-          retNon: 0,
-          parcels: [],
-        });
-      }
-      const g = groups.get(k);
-      g.days.push(r);
-      if (r.tournee_id) g.tournees.add(String(r.tournee_id));
-      g.total += Number(r.total_colis) || 0;
-      g.livree += Number(r.livree) || 0;
-      g.nonLivree += Number(r.non_livree) || 0;
-      g.ajourne += Number(r.ajourne) || 0;
-      g.annule += Number(r.annule) || 0;
-      g.retRec += Number(r.retour_recupere) || 0;
-      g.retNon += Number(r.retour_non_recupere) || 0;
-      (Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels : []).forEach((p) => {
-        g.parcels.push({ ...p, _workDate: r.work_date });
-      });
-    });
-
-    const list = Array.from(groups.values()).map((g) => ({
-      ...g,
-      rate: g.total > 0 ? (g.livree / g.total) * 100 : 0,
-    }));
+  function renderByRider(analytics = null) {
+    const a = analytics || state.lastAnalytics || computeAnalytics(state.rows);
+    const list = [...(a.riderList || [])];
 
     const sortMode = sortSelect.value;
-    list.sort((a, b) => {
-      if (sortMode === "rateAsc") return a.rate - b.rate;
-      if (sortMode === "rateDesc") return b.rate - a.rate;
-      if (sortMode === "volumeDesc") return b.total - a.total;
-      return a.name.localeCompare(b.name);
+    list.sort((aItem, bItem) => {
+      if (sortMode === "rateAsc") return aItem.rate - bItem.rate;
+      if (sortMode === "rateDesc") return bItem.rate - aItem.rate;
+      if (sortMode === "volumeDesc") return bItem.total - aItem.total;
+      return aItem.name.localeCompare(bItem.name);
     });
 
     if (list.length === 0) {
@@ -1127,7 +1203,8 @@ document.addEventListener("DOMContentLoaded", async () => {
         const isOpen = state.expandedRiders.has(g.key);
         const delivPct = g.total > 0 ? (g.livree / g.total) * 100 : 0;
         const ajPct = g.total > 0 ? (g.ajourne / g.total) * 100 : 0;
-        const anPct = g.total > 0 ? Math.max(0, 100 - delivPct - ajPct) : 0;
+        const anPct = g.total > 0 ? (g.annule / g.total) * 100 : 0;
+        const unclassPct = g.total > 0 ? Math.max(0, 100 - delivPct - ajPct - anPct) : 0;
 
         const rateStyle =
           g.rate >= 90
@@ -1139,18 +1216,21 @@ document.addEventListener("DOMContentLoaded", async () => {
         const tourneesList = Array.from(g.tournees).slice(0, 4).map((t) => `#${t}`).join(", ");
         const daysRowsHtml = g.days
           .slice()
-          .sort((a, b) => String(b.work_date).localeCompare(String(a.work_date)))
+          .sort((aRow, bRow) => String(bRow.work_date).localeCompare(String(aRow.work_date)))
           .map((d) => {
             const dr = d.total_colis > 0 ? ((Number(d.livree) / Number(d.total_colis)) * 100).toFixed(1) : "0.0";
             const drCol = Number(dr) >= 80 ? "#059669" : "#e11d48";
+            const dAj = typeof d._resolvedAj === "number" ? d._resolvedAj : (Number(d.ajourne) || 0);
+            const dAn = typeof d._resolvedAn === "number" ? d._resolvedAn : (Number(d.annule) || 0);
+            const dUnclass = typeof d._resolvedUnclass === "number" ? d._resolvedUnclass : 0;
             return `
               <tr>
                 <td><strong>${escHtml(formatFrDay(d.work_date))}</strong></td>
                 <td class="num">${escHtml(d.tournee_id || "-")}</td>
                 <td class="num"><strong>${Number(d.total_colis) || 0}</strong></td>
                 <td class="num" style="color:#059669;font-weight:700;">${Number(d.livree) || 0}</td>
-                <td class="num" style="color:#b45309;font-weight:700;">${Number(d.ajourne) || 0}</td>
-                <td class="num" style="color:#e11d48;font-weight:700;">${Number(d.annule) || 0}</td>
+                <td class="num" style="color:#b45309;font-weight:700;">${dAj}${dUnclass > 0 ? ` <span style="font-size:10px;color:#64748b;" title="${dUnclass} non classé(s)">(+${dUnclass}?)</span>` : ""}</td>
+                <td class="num" style="color:#e11d48;font-weight:700;">${dAn}</td>
                 <td class="num">${Number(d.retour_recupere) || 0} / ${Number(d.retour_non_recupere) || 0}</td>
                 <td class="num" style="color:${drCol};font-weight:700;">${dr}%</td>
               </tr>
@@ -1176,11 +1256,13 @@ document.addEventListener("DOMContentLoaded", async () => {
                   <div class="bar-deliv" style="width:${delivPct.toFixed(1)}%"></div>
                   <div class="bar-aj" style="width:${ajPct.toFixed(1)}%"></div>
                   <div class="bar-an" style="width:${anPct.toFixed(1)}%"></div>
+                  ${unclassPct > 0.1 ? `<div style="width:${unclassPct.toFixed(1)}%;height:100%;background:#94a3b8;" title="Non détaillés"></div>` : ""}
                 </div>
                 <div class="progress-legend">
                   <span>🟢 Livrés: <strong>${g.livree}</strong></span>
                   <span>🟡 Ajournés: <strong>${g.ajourne}</strong></span>
                   <span>🔴 Annulés: <strong>${g.annule}</strong></span>
+                  ${g.unclassified > 0 ? `<span style="color:#64748b;">⚪ Sans détail: <strong>${g.unclassified}</strong></span>` : ""}
                   <span>📦 Total: <strong>${g.total}</strong></span>
                 </div>
               </div>
@@ -1202,8 +1284,8 @@ document.addEventListener("DOMContentLoaded", async () => {
                     <span class="pill pill-green">${g.livree} / ${g.total}</span>
                   </h4>
                   <div style="display:flex;flex-direction:column;gap:8px;font-size:12.5px;color:#334155;">
-                    <div>• <strong>Colis Livrés :</strong> <span style="color:#059669;font-weight:700;">${g.livree}</span> (${g.rate.toFixed(1)}%)</div>
-                    <div>• <strong>Colis Non Livrés :</strong> ${g.ajourne} ajourné(s) + ${g.annule} annulé(s)</div>
+                    <div>• <strong>Colis Livrés :</strong> <span style="color:#059669;font-weight:700;">${g.livree}</span> (${g.rate.toFixed(1)}% • Corrigé : ${g.correctedRate.toFixed(1)}%)</div>
+                    <div>• <strong>Colis Non Livrés :</strong> ${g.ajourne} ajourné(s) + ${g.annule} annulé(s)${g.unclassified > 0 ? ` + ${g.unclassified} sans détail` : ""}</div>
                     <div>• <strong>Retours :</strong> ${g.retRec} récupéré(s), ${g.retNon} non récupéré(s)</div>
                     <div>• <strong>Objectif SLA 80% :</strong> ${g.rate >= 80 ? "✅ Respecté sur la période" : `⚠️ Manque ${Math.max(1, Math.ceil(g.total * 0.8) - g.livree)} colis pour 80%`}</div>
                   </div>
@@ -1237,7 +1319,7 @@ document.addEventListener("DOMContentLoaded", async () => {
                   <span>📋 Colis Non Livrés (Ce qui n'a pas été livré &amp; Motifs)</span>
                   <span class="pill pill-rose">${g.parcels.length} colis détaillé(s)</span>
                 </h4>
-                ${renderParcelTable(g.parcels)}
+                ${renderParcelTable(g.parcels, g.nonLivree)}
               </div>
             </div>
           </div>
@@ -1274,26 +1356,49 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
+    const resolveRowCounts = (r) => {
+      const parcels = Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels : [];
+      let aj = Number(r.ajourne) || 0;
+      let an = Number(r.annule) || 0;
+      const rawNon = Number(r.non_livree) || 0;
+      if (parcels.length > 0 && ((aj === 0 && an === 0) || (rawNon > 0 && parcels.length >= aj + an))) {
+        let pa = 0;
+        let pc = 0;
+        parcels.forEach((p) => {
+          const st = String(p?.statut || "").toLowerCase();
+          const rs = String(p?.raisonAnnulation || "").toLowerCase();
+          if (p?.category === "annule" || st.includes("annul") || st.includes("refus") || rs.includes("annul") || rs.includes("refus")) pc++;
+          else pa++;
+        });
+        aj = pa;
+        an = pc;
+      }
+      return { aj, an, parcels };
+    };
+
     contentContainer.innerHTML = sortedDates
       .map((dateIso) => {
         const dayRows = byDate.get(dateIso);
         let dTot = 0, dLiv = 0, dAj = 0, dAn = 0;
         dayRows.forEach((r) => {
+          const { aj, an } = resolveRowCounts(r);
           dTot += Number(r.total_colis) || 0;
           dLiv += Number(r.livree) || 0;
-          dAj += Number(r.ajourne) || 0;
-          dAn += Number(r.annule) || 0;
+          dAj += aj;
+          dAn += an;
         });
         const dRate = dTot > 0 ? ((dLiv / dTot) * 100).toFixed(1) : "0.0";
 
         const rowsHtml = dayRows
           .map((r, idx) => {
             const rr = r.total_colis > 0 ? ((Number(r.livree) / Number(r.total_colis)) * 100).toFixed(1) : "0.0";
-            const parcels = Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels : [];
+            const { aj, an, parcels } = resolveRowCounts(r);
             const uid = `day_${dateIso}_${idx}`;
             const parcelChips = parcels.length > 0
               ? parcels.map((p) => `<span style="display:inline-block;margin:2px;padding:2px 6px;border-radius:5px;font-size:10.5px;background:#fff1f2;color:#9f1239;border:1px solid #fecdd3;"><strong>${escHtml(p.colis)}</strong>: ${escHtml(p.raisonAnnulation || p.statut || "-")}</span>`).join("")
-              : `<span style="color:#059669;font-size:11px;font-weight:600;">✅ 100% livré</span>`;
+              : Number(r.non_livree) > 0
+                ? `<span style="color:#b45309;font-size:11px;font-weight:600;">⚠️ ${Number(r.non_livree)} non livré(s) — détails non extraits</span>`
+                : `<span style="color:#059669;font-size:11px;font-weight:600;">✅ 100% livré</span>`;
 
             return `
               <tr>
@@ -1301,8 +1406,8 @@ document.addEventListener("DOMContentLoaded", async () => {
                 <td class="num">${escHtml(r.tournee_id || "-")}</td>
                 <td class="num"><strong>${Number(r.total_colis) || 0}</strong></td>
                 <td class="num" style="color:#059669;font-weight:700;">${Number(r.livree) || 0}</td>
-                <td class="num" style="color:#b45309;font-weight:700;">${Number(r.ajourne) || 0}</td>
-                <td class="num" style="color:#e11d48;font-weight:700;">${Number(r.annule) || 0}</td>
+                <td class="num" style="color:#b45309;font-weight:700;">${aj}</td>
+                <td class="num" style="color:#e11d48;font-weight:700;">${an}</td>
                 <td class="num" style="font-weight:700;color:${Number(rr) >= 80 ? "#059669" : "#e11d48"};">${rr}%</td>
                 <td id="${uid}">${parcelChips}</td>
               </tr>
@@ -1677,6 +1782,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   async function runDashboardGeminiAnalysis(userQuestion = "") {
+    const myAiSeq = ++state.aiSeq;
     const analytics = state.lastAnalytics || computeAnalytics(state.rows);
     if (state.rows.length === 0) {
       showNotice("warn", "⚠️ Chargez d'abord des données depuis la table marjane avant de lancer l'analyse IA.");
@@ -1695,7 +1801,9 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     try {
       const apiKey = await resolveDashboardGeminiKey();
+      if (myAiSeq !== state.aiSeq) return;
       await refreshAiBadge();
+      if (myAiSeq !== state.aiSeq) return;
       if (!apiKey) {
         const localRep = buildLocalFallbackAiReport(analytics, userQuestion);
         localRep._fallbackReason = "Clé absente";
@@ -1724,6 +1832,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           generationConfig: { responseMimeType: "application/json", temperature: 0.2 },
         }),
       });
+      if (myAiSeq !== state.aiSeq) return;
 
       if (!resp.ok) {
         const localRep = buildLocalFallbackAiReport(analytics, userQuestion);
@@ -1732,6 +1841,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
       const json = await resp.json();
+      if (myAiSeq !== state.aiSeq) return;
       const text = json?.candidates?.[0]?.content?.parts?.[0]?.text;
       if (!text) {
         const localRep = buildLocalFallbackAiReport(analytics, userQuestion);
@@ -1742,13 +1852,16 @@ document.addEventListener("DOMContentLoaded", async () => {
       const parsed = JSON.parse(text);
       renderAiReport({ ...parsed, _engine: "gemini" });
     } catch (err) {
+      if (myAiSeq !== state.aiSeq) return;
       const localRep = buildLocalFallbackAiReport(analytics, userQuestion);
       localRep._fallbackReason = "Erreur réseau/JSON";
       renderAiReport(localRep);
     } finally {
-      if (runAiDashboardBtn) runAiDashboardBtn.disabled = false;
-      if (askAiDashboardBtn) askAiDashboardBtn.disabled = false;
-      if (triggerBtn) triggerBtn.textContent = origText;
+      if (myAiSeq === state.aiSeq) {
+        if (runAiDashboardBtn) runAiDashboardBtn.disabled = false;
+        if (askAiDashboardBtn) askAiDashboardBtn.disabled = false;
+        if (triggerBtn) triggerBtn.textContent = origText;
+      }
     }
   }
 
@@ -1760,7 +1873,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (riderExpandControls) {
       riderExpandControls.style.display = state.viewMode === "byRider" ? "flex" : "none";
     }
-    if (state.viewMode === "byRider") renderByRider();
+    if (state.viewMode === "byRider") renderByRider(analytics);
     else if (state.viewMode === "analytics") renderAnalyticsView(analytics);
     else if (state.viewMode === "byParcel") renderByParcel(analytics);
     else if (state.viewMode === "byStatus") renderByStatus(analytics);
@@ -1768,8 +1881,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   async function loadFromDatabase() {
+    const mySeq = ++state.loadSeq;
     showNotice(null, "");
     const cfgRes = await sendSwMessage({ action: "dbGetConfig" });
+    if (mySeq !== state.loadSeq) return;
+
     state.envGeminiKey = String(cfgRes?.config?.geminiApiKey || "").trim();
     refreshAiBadge();
     if (!cfgRes?.configured) {
@@ -1783,6 +1899,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     dbConnSubtitle.textContent = `Connecté à ${cfgRes.config.url} (table marjane)`;
     if (cfgRes.config?.autoSync !== false) {
       await sendSwMessage({ action: "dbAutoBackfillArchive" }).catch(() => null);
+      if (mySeq !== state.loadSeq) return;
     }
     const filters = {
       dateFrom: dateFromInput.value || "",
@@ -1794,6 +1911,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     };
 
     const res = await sendSwMessage({ action: "dbSearchRiders", filters });
+    if (mySeq !== state.loadSeq) return;
+
     if (!res?.ok) {
       showNotice("error", `❌ Erreur Supabase : ${res?.message || "Impossible de lire la table marjane."}`);
       return;
@@ -1802,7 +1921,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     state.rows = res.rows || [];
     state.deliveryBoys = res.deliveryBoys || [];
     state.ridersMap = res.ridersMap || {};
-    queryCountLabel.textContent = `${state.rows.length} tournée(s) chargée(s) depuis marjane`;
+    const analyticsNow = computeAnalytics(state.rows);
+    state.lastAnalytics = analyticsNow;
+    queryCountLabel.textContent = `${state.rows.length} tournée(s) chargée(s) depuis marjane${analyticsNow.missingDetailsRowsCount > 0 ? ` • ⚠️ ${analyticsNow.missingDetailsRowsCount} sans détail colis` : ""}`;
 
     // Populate datalist of riders
     const uniqueNames = Array.from(new Set(state.rows.map((r) => r.rider_name).filter(Boolean))).sort();
@@ -1812,6 +1933,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     if (state.rows.length > 0) {
       const gKey = await resolveDashboardGeminiKey();
+      if (mySeq !== state.loadSeq) return;
       const sig = `${filters.dateFrom}|${filters.dateTo}|${filters.riderQuery}|${filters.tourneeQuery}|${filters.parcelQuery}|${state.rows.length}|${state.lastAnalytics?.total || 0}|${gKey ? "ai" : "local"}`;
       if (sig !== state.lastAiDatasetSig) {
         state.lastAiDatasetSig = sig;
@@ -1895,7 +2017,58 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   document.getElementById("applyFiltersBtn").addEventListener("click", loadFromDatabase);
   document.getElementById("refreshBtn").addEventListener("click", loadFromDatabase);
+  if (dedupeDbBtn) {
+    dedupeDbBtn.addEventListener("click", async () => {
+      const origText = dedupeDbBtn.textContent;
+      dedupeDbBtn.disabled = true;
+      dedupeDbBtn.textContent = "⏳ Nettoyage DB...";
+      try {
+        const res = await sendSwMessage({ action: "dbDeduplicateMarjane" });
+        if (!res || res.ok === false) {
+          showNotice("error", `❌ Échec nettoyage doublons : ${res?.error || "Erreur inconnue"}`);
+        } else {
+          state.lastAiDatasetSig = "";
+          showNotice(
+            "info",
+            `🧹 Nettoyage DB terminé : ${res.deletedDuplicates || 0} doublon(s) supprimé(s) sur ${res.scannedRows || 0} lignes (${res.mergedGroups || 0} groupe(s) fusionné(s)).`
+          );
+          await loadFromDatabase();
+        }
+      } catch (e) {
+        showNotice("error", `❌ Erreur nettoyage doublons : ${e.message}`);
+      } finally {
+        dedupeDbBtn.disabled = false;
+        dedupeDbBtn.textContent = origText;
+      }
+    });
+  }
+  if (singleDateInput) {
+    singleDateInput.addEventListener("change", () => {
+      const d = singleDateInput.value || "";
+      if (d) {
+        dateFromInput.value = d;
+        dateToInput.value = d;
+        const todayIso = localIsoOffset(0);
+        const yestIso = localIsoOffset(-1);
+        presetBtns.forEach((b) =>
+          b.classList.toggle("active", (d === todayIso && b.dataset.days === "TODAY") || (d === yestIso && b.dataset.days === "YESTERDAY"))
+        );
+      } else {
+        dateFromInput.value = "";
+        dateToInput.value = "";
+        presetBtns.forEach((b) => b.classList.toggle("active", b.dataset.days === "ALL"));
+      }
+      return loadFromDatabase();
+    });
+  }
+  [dateFromInput, dateToInput].forEach((inp) => {
+    inp.addEventListener("change", () => {
+      syncSingleDateField();
+      presetBtns.forEach((b) => b.classList.remove("active"));
+    });
+  });
   document.getElementById("clearFiltersBtn").addEventListener("click", () => {
+    if (singleDateInput) singleDateInput.value = "";
     dateFromInput.value = "";
     dateToInput.value = "";
     riderInput.value = "";

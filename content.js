@@ -1062,12 +1062,26 @@ function isCaissierPage() {
 }
 
 function getCaissierDateFilter() {
-  const dateInput = document.querySelector(
-    "input[name='dateFilter'], input#dateFilter, input[type='date']"
-  );
-  if (dateInput && dateInput.value) {
-    return dateInput.value.trim();
+  const selectors = [
+    "input[name='dateFilter']",
+    "input#dateFilter",
+    "input[name*='date' i]",
+    "input#Date",
+    "input[type='date']",
+  ];
+  for (const sel of selectors) {
+    const el = document.querySelector(sel);
+    if (el && el.value && parseIsoDateOrNull(el.value)) {
+      return el.value.trim();
+    }
   }
+  try {
+    const qs = new URLSearchParams(window.location.search || "");
+    const uDate = qs.get("dateFilter") || qs.get("date") || qs.get("Date");
+    if (uDate && parseIsoDateOrNull(uDate)) {
+      return uDate.trim();
+    }
+  } catch (_) {}
   const today = new Date();
   const y = today.getFullYear();
   const m = String(today.getMonth() + 1).padStart(2, "0");
@@ -2029,6 +2043,10 @@ var caissierProcessedDate = null;
 var caissierDbFetchedDates = new Set();
 var caissierDbPendingDates = new Set();
 var dbSyncSignatureMap = new Map();
+var caissierTransitionHoldUntil = 0;
+var caissierBgFetchInFlight = new Set();
+var caissierBgDoneSig = new Map();
+var caissierObserverTimer = null;
 
 function sendDbMessage(payload) {
   return new Promise((resolve) => {
@@ -2044,24 +2062,37 @@ function sendDbMessage(payload) {
   });
 }
 
-function syncCaissierDayToDb(dateIso, deliveryBoys) {
+function syncCaissierDayToDb(dateIso, deliveryBoys, ridersMap = null) {
   if (!dateIso || !Array.isArray(deliveryBoys) || deliveryBoys.length === 0) return;
-  const sig = JSON.stringify(
-    deliveryBoys.map((b) => [
+  const hasNd = ridersMap && typeof ridersMap === "object" && Object.keys(ridersMap).length > 0;
+  const ndSig = hasNd
+    ? Object.entries(ridersMap)
+        .filter(([, v]) => v && typeof v === "object" && !v.fromCache)
+        .map(([k, v]) => [k, v.tourneeId || "", (v.parcels || []).map((p) => `${p.colis}:${p.statut}`).join(",")])
+    : null;
+  const sig = JSON.stringify({
+    boys: deliveryBoys.map((b) => [
       b.name,
       b.tourneeId || "",
       b.totalColis || 0,
       b.livree || 0,
       b.nonLivree || 0,
-      b.ajourne || 0,
-      b.annule || 0,
+      typeof b.ajourne === "number" ? b.ajourne : null,
+      typeof b.annule === "number" ? b.annule : null,
       b.retourRecupere || 0,
       b.retourNonRecupere || 0,
-    ])
-  );
+    ]),
+    ndSig,
+  });
   if (dbSyncSignatureMap.get(`r:${dateIso}`) === sig) return;
   dbSyncSignatureMap.set(`r:${dateIso}`, sig);
-  sendDbMessage({ action: "dbSaveRidersDay", dateIso, deliveryBoys, requireAutoSync: true });
+  sendDbMessage({
+    action: "dbSaveRidersDay",
+    dateIso,
+    deliveryBoys,
+    ...(hasNd ? { ridersMap } : {}),
+    requireAutoSync: true,
+  });
 }
 
 function syncNonDeliveredToDb(dateIso, ridersMap) {
@@ -2077,8 +2108,85 @@ function syncNonDeliveredToDb(dateIso, ridersMap) {
   sendDbMessage({ action: "dbSaveNonDelivered", dateIso, ridersMap: cleanPayload, requireAutoSync: true });
 }
 
+async function triggerBackgroundParcelSync(dateFilter, deliveryBoys) {
+  if (!dateFilter || !Array.isArray(deliveryBoys) || deliveryBoys.length === 0) return;
+  if (typeof fetchAllRidersNonDeliveredParcels !== "function") return;
+  if (caissierBgFetchInFlight.has(dateFilter)) return;
+
+  const hasTourneeLinks = deliveryBoys.some((b) => b?.tourneeId && b.tourneeId !== "N/A");
+  if (!hasTourneeLinks) return;
+
+  const bgSig = JSON.stringify(
+    deliveryBoys.map((b) => [b.name, b.tourneeId || "", b.livree || 0, b.nonLivree || 0])
+  );
+  if (caissierBgDoneSig.get(dateFilter) === bgSig) return;
+
+  caissierBgFetchInFlight.add(dateFilter);
+  try {
+    const results = await fetchAllRidersNonDeliveredParcels(null, dateFilter);
+    const activeNow = toIsoDateStr(getCaissierDateFilter());
+    if (activeNow !== dateFilter) {
+      // User changed dateFilter while background fetch ran — abort saving to wrong date
+      return;
+    }
+
+    const normK = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+    const byTid = new Map();
+    const byName = new Map();
+    Object.entries(results || {}).forEach(([k, v]) => {
+      if (!v || typeof v !== "object") return;
+      if (v.tourneeId && v.tourneeId !== "N/A") byTid.set(String(v.tourneeId).trim(), v);
+      byName.set(normK(v.livreur || k), v);
+    });
+
+    const enrichedBoys = deliveryBoys.map((boy) => {
+      if (Number(boy.nonLivree) === 0) return { ...boy, ajourne: 0, annule: 0 };
+      const cand = (boy.tourneeId && byTid.get(String(boy.tourneeId).trim())) || byName.get(normK(boy.name));
+      const match =
+        cand && isNonDeliveredEntryForDate(cand, dateFilter, boy.tourneeId, true) ? cand : null;
+      if (!match) return boy;
+      const validP = filterParcelsForDayAndTournee(match.parcels || [], dateFilter, boy.tourneeId);
+      if (validP.length > 0) {
+        let ajourne = 0;
+        let annule = 0;
+        validP.forEach((p) => {
+          if (classifyParcelAjournAnnule(p) === "annule") annule++;
+          else ajourne++;
+        });
+        return { ...boy, ajourne, annule };
+      }
+      if (!match.fromCache) {
+        return { ...boy, ajourne: 0, annule: 0 };
+      }
+      return boy;
+    });
+
+    await new Promise((res) => {
+      chrome.storage.local.get({ caissier_history: {} }, (st) => {
+        const hist = st.caissier_history || {};
+        if (hist[dateFilter]) {
+          hist[dateFilter] = {
+            ...hist[dateFilter],
+            updatedAt: new Date().toISOString(),
+            deliveryBoys: enrichedBoys,
+          };
+        }
+        chrome.storage.local.set({ caissier_history: hist, deliveryBoys: enrichedBoys, deliveryBoysDate: dateFilter }, res);
+      });
+    });
+
+    caissierBgDoneSig.set(dateFilter, bgSig);
+    syncCaissierDayToDb(dateFilter, enrichedBoys, results);
+  } catch (err) {
+    console.warn(`[GoFleet Enhancer] Auto-fetch colis en arrière-plan ignoré (${dateFilter}):`, err?.message || err);
+  } finally {
+    caissierBgFetchInFlight.delete(dateFilter);
+  }
+}
+
 function handleCaissierPage() {
   if (!isCaissierPage()) return;
+  if (Date.now() < caissierTransitionHoldUntil) return;
 
   const rawDateFilter = getCaissierDateFilter();
   const dateFilter = toIsoDateStr(rawDateFilter);
@@ -2103,6 +2211,31 @@ function handleCaissierPage() {
         { caissier_history: {}, gofleet_non_delivered_history: {}, gofleet_non_delivered_by_rider: {} },
         (res) => {
           const history = res.caissier_history || {};
+
+          // Cross-day guard: if live DOM tourneeIds ALREADY belong strictly to another date (e.g. during slow AJAX page refresh between 11/12 & 12/12), skip overwriting dateFilter!
+          const liveTids = rawDeliveryBoys
+            .map((b) => (b?.tourneeId && b.tourneeId !== "N/A" ? String(b.tourneeId).trim() : ""))
+            .filter(Boolean);
+          if (liveTids.length > 0) {
+            const matchedDatesOther = new Set();
+            let matchedCurrentCount = 0;
+            for (const [dKey, hVal] of Object.entries(history)) {
+              const isoK = parseIsoDateOrNull(dKey);
+              if (!isoK || !Array.isArray(hVal?.deliveryBoys)) continue;
+              const hTids = new Set(hVal.deliveryBoys.map((b) => String(b?.tourneeId || "").trim()).filter(Boolean));
+              const overlap = liveTids.filter((t) => hTids.has(t)).length;
+              if (overlap > 0) {
+                if (isoK === dateFilter) matchedCurrentCount += overlap;
+                else matchedDatesOther.add(isoK);
+              }
+            }
+            if (matchedCurrentCount === 0 && matchedDatesOther.size > 0) {
+              console.warn(
+                `[GoFleet Enhancer] Garde anti-mélange : les tournées DOM (${liveTids.join(",")}) appartiennent déjà à [${Array.from(matchedDatesOther).join(",")}] et non à ${dateFilter}. Sauvegarde annulée.`
+              );
+              return;
+            }
+          }
           const prevBoys = history[dateFilter]?.deliveryBoys || [];
           const normK = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
           const knownTids = new Set(
@@ -2186,6 +2319,7 @@ function handleCaissierPage() {
               `[GoFleet Enhancer] Sauvegarde automatique : ${deliveryBoys.length} livreurs pour le ${dateFilter}`
             );
             syncCaissierDayToDb(dateFilter, deliveryBoys);
+            triggerBackgroundParcelSync(dateFilter, deliveryBoys);
             if (caissierProcessedDate !== dateFilter) {
               caissierProcessedDate = dateFilter;
               showAutoSaveBadge(deliveryBoys.length, dateFilter);
@@ -2243,24 +2377,27 @@ if (isCaissierPage()) {
     if (
       isCaissierPage() &&
       e.target &&
-      (e.target.matches("input[name='dateFilter'], input#dateFilter, input[type='date']") ||
-        e.target.closest("input[name='dateFilter'], input#dateFilter, input[type='date']"))
+      (e.target.matches("input[name='dateFilter'], input#dateFilter, input[name*='date' i], input#Date, input[type='date']") ||
+        e.target.closest("input[name='dateFilter'], input#dateFilter, input[name*='date' i], input#Date, input[type='date']"))
     ) {
+      caissierTransitionHoldUntil = Date.now() + 1300;
       document.getElementById("gofleet-history-banner")?.remove();
       document.getElementById("gofleet-history-cards-wrapper")?.remove();
       document.getElementById("gofleet-history-notice")?.remove();
-      setTimeout(handleCaissierPage, 600);
-      setTimeout(handleCaissierPage, 1600);
+      setTimeout(handleCaissierPage, 1400);
+      setTimeout(handleCaissierPage, 2500);
     }
   });
 
   if (document.body && document.body instanceof Node) {
     var caissierObserver = new MutationObserver(() => {
+      if (Date.now() < caissierTransitionHoldUntil) return;
       if (
         !document.getElementById("gofleet-history-cards-wrapper") &&
         !document.getElementById("gofleet-history-notice")
       ) {
-        handleCaissierPage();
+        clearTimeout(caissierObserverTimer);
+        caissierObserverTimer = setTimeout(handleCaissierPage, 250);
       }
     });
     caissierObserver.observe(document.body, { childList: true, subtree: true });
@@ -2497,23 +2634,33 @@ function isTraitementLivreurPage() {
   );
 }
 
+function isPlaceholderRiderName(name) {
+  const s = String(name || "").replace(/\s+/g, " ").trim();
+  if (!s) return true;
+  return /^(?:n[°o]?\s*tourn[eé]+e?(?:\s*[:#-]?\s*\S.*)?|tourn[eé]+e?\s*[:#-]?\s*\d+.*|livreur[_\s-]*(?:inconnu|tournee|\d+).*|#?\d{4,})$/i.test(s);
+}
+
 function extractPageLivreurName(root = document) {
-  const el = root.querySelector(".caissier-style label.ml-3, .caissier-style label");
-  if (el && el.textContent.trim()) {
-    const clean = el.textContent.replace(/^livreur\s*[:：]?\s*/i, "").trim();
-    if (clean) return clean;
+  const labelEls = root.querySelectorAll(".caissier-style label.ml-3, .caissier-style label");
+  for (const el of labelEls) {
+    const raw = (el.textContent || "").replace(/\s+/g, " ").trim();
+    if (!raw) continue;
+    // Skip "N° Tournee : 220071629" labels when looking for the rider's actual name
+    if (/n[°o]?\s*tourn[eé]+e?\s*[:：]/i.test(raw)) continue;
+    const clean = raw.replace(/^livreur\s*[:：]?\s*/i, "").trim();
+    if (clean && !isPlaceholderRiderName(clean)) return clean;
   }
   const caissierStyle = root.querySelector(".caissier-style");
   if (caissierStyle) {
     const text = caissierStyle.textContent.trim();
     const m = text.match(/livreur\s*[:：]?\s*([A-Za-zÀ-ÿ\s'-]+?)(?:\s*[-–•|]|\s*tourn|\s*$)/i);
-    if (m && m[1].trim()) return m[1].trim();
+    if (m && m[1].trim() && !isPlaceholderRiderName(m[1].trim())) return m[1].trim();
   }
-  const headers = root.querySelectorAll(".card-title, h1, h2, h3, h4, h5, h6, .subheader, .breadcrumb");
+  const headers = root.querySelectorAll(".card-title, h1, h2, h3, h4, h5, h6, .subheader, .breadcrumb, .caissier-style span, .caissier-style strong");
   for (const h of headers) {
     const text = h.textContent.trim();
     const m = text.match(/livreur\s*[:：]?\s*([A-Za-zÀ-ÿ\s'-]+?)(?:\s*[-–•|]|\s*$)/i);
-    if (m && m[1].trim()) return m[1].trim();
+    if (m && m[1].trim() && !isPlaceholderRiderName(m[1].trim())) return m[1].trim();
   }
   const urlParams = new URLSearchParams(window.location.search);
   const tourneeId = urlParams.get("TourneeId") || urlParams.get("tourneeId") || urlParams.get("TournneId") || urlParams.get("tournneId");
@@ -2530,11 +2677,34 @@ function extractPageTourneeId(root = document) {
   return "N/A";
 }
 
+function extractPageDateIso(root = document) {
+  try {
+    if (typeof window !== "undefined" && window.location?.search) {
+      const qs = new URLSearchParams(window.location.search);
+      const qd = qs.get("dateFilter") || qs.get("date") || qs.get("Date");
+      const qIso = parseIsoDateOrNull(qd);
+      if (qIso) return qIso;
+    }
+    const sel = root.querySelector("input[name='dateFilter'], input#dateFilter, input[name*='date' i], input#Date, input[type='date']");
+    if (sel && sel.value) {
+      const iIso = parseIsoDateOrNull(sel.value);
+      if (iIso) return iIso;
+    }
+    const hdrText = root.querySelector(".caissier-style, .subheader, .page-title, .card-header")?.textContent || "";
+    const fr = hdrText.match(/\b(\d{2}\/\d{2}\/\d{4})\b/);
+    if (fr) return parseIsoDateOrNull(fr[1]);
+    const isoM = hdrText.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+    if (isoM) return isoM[1];
+  } catch (_) {}
+  return "";
+}
+
 function extractNonDeliveredParcelsFromDOM(root = document, fallbackLivreurName = null, tourneeId = null, targetDateStr = null) {
   const livreurName = fallbackLivreurName || extractPageLivreurName(root);
   const resolvedTourneeId = tourneeId || extractPageTourneeId(root);
-  const resolvedIso = parseIsoDateOrNull(targetDateStr) || toIsoDateStr();
-  const formattedDate = getDayAndFormattedDateFr(resolvedIso).dateFormatted;
+  const explicitTargetIso = parseIsoDateOrNull(targetDateStr);
+  const pageDetectedIso = explicitTargetIso || extractPageDateIso(root) || "";
+  const formattedDate = pageDetectedIso ? getDayAndFormattedDateFr(pageDetectedIso).dateFormatted : "";
 
   const cardSelector =
     ".js-colis-data, .js-colis-details-row, [data-colinum], [data-numcolis], .caissier-card";
@@ -2734,13 +2904,15 @@ function extractNonDeliveredParcelsFromDOM(root = document, fallbackLivreurName 
     if (phoneEl) {
       phone = phoneEl.textContent.trim();
     } else {
+      const cardTxt = card.textContent || "";
       const phoneMatch =
-        card.textContent.match(/\b0[5-7]\d{8}\b/) || card.textContent.match(/\+212\d{9}\b/);
+        cardTxt.match(/\b0[5-7]\d{8}\b/) || cardTxt.match(/\+212\d{9}\b/);
       if (phoneMatch) phone = phoneMatch[0];
     }
 
     nonDeliveredList.push({
       date: formattedDate,
+      ...(pageDetectedIso ? { dateIso: pageDetectedIso } : {}),
       colis: colisNumber,
       statut: status,
       raisonAnnulation: reason,
@@ -2758,7 +2930,7 @@ function extractNonDeliveredParcelsFromDOM(root = document, fallbackLivreurName 
   return {
     livreur: livreurName,
     tourneeId: resolvedTourneeId,
-    date: formattedDate,
+    ...(pageDetectedIso ? { date: formattedDate, dateIso: pageDetectedIso } : {}),
     deliveredCount,
     totalCount: deliveredCount + nonDeliveredList.length,
     parcels: nonDeliveredList,
@@ -2778,23 +2950,44 @@ function saveNonDeliveredParcelsToStorage(data) {
 
         const tidStr = data.tourneeId && data.tourneeId !== "N/A" ? String(data.tourneeId).trim() : "";
         let resolvedDateIso = parseIsoDateOrNull(data.dateIso);
-        if (!resolvedDateIso && typeof isCaissierPage === "function" && isCaissierPage()) {
-          resolvedDateIso = toIsoDateStr(getCaissierDateFilter());
-        }
+        // Priority: resolve exact TourneeId from archived Caissier days before defaulting to today (prevents saving 11/12 tournee under 12/12!)
         if (!resolvedDateIso && tidStr) {
-          for (const [dKey, hVal] of Object.entries(caissierHistory)) {
-            const boys = hVal?.deliveryBoys || [];
+          const histDatesDesc = Object.keys(caissierHistory).sort().reverse();
+          for (const dKey of histDatesDesc) {
+            const boys = caissierHistory[dKey]?.deliveryBoys || [];
             if (boys.some((b) => b?.tourneeId && String(b.tourneeId).trim() === tidStr)) {
               resolvedDateIso = parseIsoDateOrNull(dKey) || resolvedDateIso;
               break;
             }
           }
         }
+        if (!resolvedDateIso && typeof isCaissierPage === "function" && isCaissierPage()) {
+          resolvedDateIso = toIsoDateStr(getCaissierDateFilter());
+        }
         if (!resolvedDateIso) {
           resolvedDateIso = toIsoDateStr(data.date);
         }
 
         const formattedResolvedDate = getDayAndFormattedDateFr(resolvedDateIso).dateFormatted;
+
+        // If extracted page name was a placeholder like "N° Tournee : 220071629", resolve real rider name via caissierHistory + tourneeId
+        let resolvedLivreur = String(data.livreur || "").replace(/\s+/g, " ").trim();
+        if (isPlaceholderRiderName(resolvedLivreur) && tidStr) {
+          const histDates = [resolvedDateIso, ...Object.keys(caissierHistory).sort().reverse()].filter(Boolean);
+          for (const dKey of histDates) {
+            const boys = caissierHistory[dKey]?.deliveryBoys || [];
+            const matchBoy = boys.find((b) => b?.tourneeId && String(b.tourneeId).trim() === tidStr && !isPlaceholderRiderName(b.name));
+            if (matchBoy) {
+              resolvedLivreur = String(matchBoy.name).replace(/\s+/g, " ").trim();
+              break;
+            }
+          }
+        }
+        // Never save/sync fake "N° Tournee : ..." placeholder rows when real rider name could not be resolved
+        if (isPlaceholderRiderName(resolvedLivreur)) {
+          return resolve({ saved: false, skippedPlaceholder: true, tourneeId: tidStr || null });
+        }
+
         const dateMap = historyMap[resolvedDateIso] || {};
 
         const mergeEntry = (existingEntry) => {
@@ -2807,11 +3000,22 @@ function saveNonDeliveredParcelsToStorage(data) {
             (!exIso || exIso === resolvedDateIso) &&
             (!tidStr || !exTid || tidStr === exTid);
 
-          const rawIncoming = (data.parcels || []).filter((p) => p && p.colis).map((p) => ({
-            ...p,
-            date: parseIsoDateOrNull(p.date) === resolvedDateIso ? p.date : formattedResolvedDate,
-            tourneeId: (p.tourneeId && p.tourneeId !== "N/A") ? p.tourneeId : (tidStr || "N/A"),
-          }));
+          const rawIncoming = (data.parcels || [])
+            .filter((p) => {
+              if (!p || !p.colis) return false;
+              const pIso = parseIsoDateOrNull(p.dateIso || p.date);
+              if (pIso && pIso !== resolvedDateIso) return false; // Never re-label another day's parcel as resolvedDateIso!
+              const pTid = p.tourneeId && p.tourneeId !== "N/A" ? String(p.tourneeId).trim() : "";
+              if (tidStr && pTid && pTid !== tidStr) return false;
+              return true;
+            })
+            .map((p) => ({
+              ...p,
+              livreur: resolvedLivreur,
+              date: parseIsoDateOrNull(p.date) === resolvedDateIso ? p.date : formattedResolvedDate,
+              dateIso: resolvedDateIso,
+              tourneeId: (p.tourneeId && p.tourneeId !== "N/A") ? p.tourneeId : (tidStr || "N/A"),
+            }));
 
           const isFullLiveScrape =
             rawIncoming.length > 0 || (typeof data.deliveredCount === "number" && data.deliveredCount > 0);
@@ -2841,7 +3045,7 @@ function saveNonDeliveredParcelsToStorage(data) {
               : data.totalCount ?? (sameContext ? existingEntry?.totalCount : undefined);
 
           return {
-            livreur: data.livreur,
+            livreur: resolvedLivreur,
             tourneeId: tidStr || (sameContext ? exTid : "") || "N/A",
             date: formattedResolvedDate,
             dateIso: resolvedDateIso,
@@ -2852,13 +3056,13 @@ function saveNonDeliveredParcelsToStorage(data) {
           };
         };
 
-        const nextForDate = mergeEntry(dateMap[data.livreur]);
-        const exGlobal = currentMap[data.livreur];
+        const nextForDate = mergeEntry(dateMap[resolvedLivreur]);
+        const exGlobal = currentMap[resolvedLivreur];
         const exGlobalIso = parseIsoDateOrNull(exGlobal?.dateIso || exGlobal?.date);
         if (!exGlobalIso || resolvedDateIso >= exGlobalIso) {
-          currentMap[data.livreur] = mergeEntry(exGlobal);
+          currentMap[resolvedLivreur] = mergeEntry(exGlobal);
         }
-        dateMap[data.livreur] = nextForDate;
+        dateMap[resolvedLivreur] = nextForDate;
         historyMap[resolvedDateIso] = dateMap;
 
         chrome.storage.local.set(
@@ -2867,7 +3071,7 @@ function saveNonDeliveredParcelsToStorage(data) {
             gofleet_non_delivered_history: historyMap,
           },
           () => {
-            syncNonDeliveredToDb(resolvedDateIso, { [data.livreur]: nextForDate });
+            syncNonDeliveredToDb(resolvedDateIso, { [resolvedLivreur]: nextForDate });
             resolve({ saved: true, dateIso: resolvedDateIso, entry: nextForDate });
           }
         );
@@ -2968,11 +3172,12 @@ function findRidersOnCaissierPage(root = document) {
 
 // Fetch TraitementLivreurExcute page for every rider on the Caissier page,
 // strictly isolating data to activeDateIso + rider.tourneeId (with >24h same-day fallback).
-async function fetchAllRidersNonDeliveredParcels(onProgress) {
+async function fetchAllRidersNonDeliveredParcels(onProgress, explicitDateStr = null) {
   const activeDateIso =
-    typeof isCaissierPage === "function" && isCaissierPage()
+    parseIsoDateOrNull(explicitDateStr) ||
+    (typeof isCaissierPage === "function" && isCaissierPage()
       ? toIsoDateStr(getCaissierDateFilter())
-      : toIsoDateStr();
+      : toIsoDateStr());
   const activeDateFr = getDayAndFormattedDateFr(activeDateIso).dateFormatted;
   const riders = findRidersOnCaissierPage();
   const savedForDate = await getSavedNonDeliveredForDate(activeDateIso);

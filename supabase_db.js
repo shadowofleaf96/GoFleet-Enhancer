@@ -27,6 +27,12 @@ export function normalizeTourneeKey(tourneeId) {
   return s;
 }
 
+export function isPlaceholderRiderName(name) {
+  const s = String(name || "").replace(/\s+/g, " ").trim();
+  if (!s) return true;
+  return /^(?:n[°o]?\s*tourn[eé]+e?(?:\s*[:#-]?\s*\S.*)?|tourn[eé]+e?\s*[:#-]?\s*\d+.*|livreur[_\s-]*(?:inconnu|tournee|\d+).*|#?\d{4,})$/i.test(s);
+}
+
 function parseIsoOrNull(dateStr) {
   if (!dateStr || typeof dateStr !== "string") return null;
   const s = dateStr.trim();
@@ -271,6 +277,7 @@ export function buildMarjaneRows(workDate, deliveryBoys, ridersMap = null) {
     const totalColis = Number(boy.totalColis) || 0;
     const livree = Number(boy.livree) || 0;
     const nonLivree = Number(boy.nonLivree) || 0;
+    const hasExplicitCounts = typeof boy.ajourne === "number" && typeof boy.annule === "number";
 
     let ajourne = nonLivree === 0 ? 0 : Number(boy.ajourne) || 0;
     let annule = nonLivree === 0 ? 0 : Number(boy.annule) || 0;
@@ -308,19 +315,30 @@ export function buildMarjaneRows(workDate, deliveryBoys, ridersMap = null) {
           ? []
           : ndMatch
             ? cleanParcelsArray(ndMatch.parcels || [], isoDate, boy.tourneeId)
-            : [];
+            : null;
 
-      if (parcels.length > 0) {
-        let a = 0;
-        let c = 0;
-        parcels.forEach((p) => {
-          if (p.category === "annule") c++;
-          else a++;
-        });
-        row.ajourne = a;
-        row.annule = c;
+      if (Array.isArray(parcels)) {
+        if (parcels.length > 0) {
+          let a = 0;
+          let c = 0;
+          parcels.forEach((p) => {
+            if (p.category === "annule") c++;
+            else a++;
+          });
+          row.ajourne = a;
+          row.annule = c;
+          row._hasFullParcels = true;
+        } else if (nonLivree === 0 || (ndMatch && !ndMatch.fromCache)) {
+          row.ajourne = 0;
+          row.annule = 0;
+          row._hasFullParcels = true;
+        }
+        if (row._hasFullParcels) {
+          row.non_delivered_parcels = parcels;
+        }
       }
-      row.non_delivered_parcels = parcels;
+    } else if (nonLivree > 0 && !hasExplicitCounts) {
+      row._summaryOnlyPreserveDetails = true;
     }
 
     deduped.set(`${isoDate}::${riderKey}::${tKey}`, row);
@@ -329,28 +347,159 @@ export function buildMarjaneRows(workDate, deliveryBoys, ridersMap = null) {
   return Array.from(deduped.values());
 }
 
-export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMap = null, requireAutoSync = true } = {}) {
+export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMap = null, requireAutoSync = true, forceOverwrite = false } = {}) {
   const cfg = await getSupabaseConfig();
   if (!cfg.url || !cfg.key) return { ok: false, skipped: true, reason: "unconfigured" };
   if (requireAutoSync && !cfg.autoSync) return { ok: false, skipped: true, reason: "autosync_disabled" };
 
-  const rows = buildMarjaneRows(workDate, deliveryBoys, ridersMap);
-  if (rows.length === 0) return { ok: true, count: 0 };
+  const rawRows = buildMarjaneRows(workDate, deliveryBoys, ridersMap);
+  if (rawRows.length === 0) return { ok: true, count: 0 };
 
-  await supabaseRequest(cfg, `${SUPABASE_TABLE}?on_conflict=work_date,rider_key,tournee_key`, {
-    method: "POST",
-    headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-    body: JSON.stringify(rows),
-  });
+  const isoDate = rawRows[0].work_date;
 
-  const parcelCount = rows.reduce(
-    (s, r) => s + (Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels.length : 0),
-    0
-  );
-  return { ok: true, count: rows.length, parcelCount, workDate: rows[0].work_date };
+  // Multi-user duplicate & overwrite protection: fetch existing DB state for isoDate before writing
+  let existingDbRows = [];
+  if (!forceOverwrite) {
+    try {
+      const q = new URLSearchParams();
+      q.set("select", "work_date,rider_key,rider_name,tournee_key,tournee_id,total_colis,livree,non_livree,ajourne,annule,non_delivered_parcels");
+      q.append("work_date", `eq.${isoDate}`);
+      const res = await supabaseRequest(cfg, `${SUPABASE_TABLE}?${q.toString()}`, { method: "GET" });
+      if (Array.isArray(res)) existingDbRows = res;
+    } catch (_) {}
+  }
+
+  const dbByComposite = new Map();
+  const dbByRider = new Map();
+  for (const ex of existingDbRows) {
+    const rk = normalizeRiderKey(ex.rider_key || ex.rider_name);
+    const tk = normalizeTourneeKey(ex.tournee_key || ex.tournee_id);
+    dbByComposite.set(`${isoDate}::${rk}::${tk}`, ex);
+    if (!dbByRider.has(rk)) dbByRider.set(rk, []);
+    dbByRider.get(rk).push(ex);
+  }
+
+  const upsertRows = [];
+  const summaryOnlyRows = [];
+  let parcelCount = 0;
+  let skippedAlreadySaved = 0;
+
+  for (const r of rawRows) {
+    const clean = { ...r };
+    const preserve = Boolean(clean._summaryOnlyPreserveDetails);
+    delete clean._summaryOnlyPreserveDetails;
+    delete clean._hasFullParcels;
+
+    if (!forceOverwrite && existingDbRows.length > 0) {
+      const compKey = `${clean.work_date}::${clean.rider_key}::${clean.tournee_key}`;
+      let existing = dbByComposite.get(compKey) || null;
+      if (!existing) {
+        const sameRiderList = dbByRider.get(clean.rider_key) || [];
+        if (sameRiderList.length > 0) {
+          // Another user already saved this rider on this day — avoid duplicate row (e.g. NONE vs tourneeId)
+          existing = sameRiderList[0];
+          if (clean.tournee_key === "NONE" && existing.tournee_key && existing.tournee_key !== "NONE") {
+            skippedAlreadySaved++;
+            continue;
+          }
+        }
+      }
+
+      if (existing) {
+        const dbParcelsLen = Array.isArray(existing.non_delivered_parcels) ? existing.non_delivered_parcels.length : 0;
+        const dbHasDetails =
+          Number(existing.non_livree) === 0 ||
+          dbParcelsLen > 0 ||
+          (Number(existing.ajourne) || 0) + (Number(existing.annule) || 0) > 0;
+        const incParcelsLen = Array.isArray(clean.non_delivered_parcels) ? clean.non_delivered_parcels.length : 0;
+        const incAdvancesProgress =
+          clean.livree > (Number(existing.livree) || 0) ||
+          clean.total_colis > (Number(existing.total_colis) || 0);
+        const incFillsMissingDetails =
+          (Number(existing.non_livree) || 0) > 0 && dbParcelsLen === 0 && incParcelsLen > 0;
+
+        if (!incAdvancesProgress && !incFillsMissingDetails) {
+          // Day already saved in DB (by current user or teammate) — skip without duplicating or overwriting
+          if (dbHasDetails || (clean.total_colis <= (Number(existing.total_colis) || 0) && clean.livree <= (Number(existing.livree) || 0))) {
+            skippedAlreadySaved++;
+            continue;
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(clean.non_delivered_parcels)) {
+      parcelCount += clean.non_delivered_parcels.length;
+    }
+    if (preserve) summaryOnlyRows.push(clean);
+    else upsertRows.push(clean);
+  }
+
+  if (upsertRows.length === 0 && summaryOnlyRows.length === 0) {
+    return {
+      ok: true,
+      count: 0,
+      parcelCount: 0,
+      skipped: true,
+      skippedAlreadySaved,
+      reason: "already_saved_in_db",
+      workDate: isoDate,
+    };
+  }
+
+  // Group upsertRows by uniform key shape (with vs without non_delivered_parcels) as required by PostgREST bulk POST
+  const withParcels = upsertRows.filter((r) => Array.isArray(r.non_delivered_parcels));
+  const withoutParcels = upsertRows.filter((r) => !Array.isArray(r.non_delivered_parcels));
+
+  for (const batch of [withParcels, withoutParcels]) {
+    if (batch.length === 0) continue;
+    await supabaseRequest(cfg, `${SUPABASE_TABLE}?on_conflict=work_date,rider_key,tournee_key`, {
+      method: "POST",
+      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify(batch),
+    });
+  }
+
+  // For summary-only rows where non_livree > 0 and ajourne/annule weren't parsed yet, PATCH existing row without wiping ajourne/annule/parcels
+  for (const r of summaryOnlyRows) {
+    const params = new URLSearchParams();
+    params.append("work_date", `eq.${r.work_date}`);
+    params.append("rider_key", `eq.${r.rider_key}`);
+    params.append("tournee_key", `eq.${r.tournee_key}`);
+    const patched = await supabaseRequest(cfg, `${SUPABASE_TABLE}?${params.toString()}`, {
+      method: "PATCH",
+      headers: { Prefer: "return=representation" },
+      body: JSON.stringify({
+        rider_name: r.rider_name,
+        tournee_id: r.tournee_id,
+        total_colis: r.total_colis,
+        livree: r.livree,
+        non_livree: r.non_livree,
+        retour_recupere: r.retour_recupere,
+        retour_non_recupere: r.retour_non_recupere,
+        delivery_rate: r.delivery_rate,
+        updated_at: r.updated_at,
+      }),
+    });
+    if (!Array.isArray(patched) || patched.length === 0) {
+      await supabaseRequest(cfg, `${SUPABASE_TABLE}?on_conflict=work_date,rider_key,tournee_key`, {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify([r]),
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    count: upsertRows.length + summaryOnlyRows.length,
+    parcelCount,
+    skippedAlreadySaved,
+    workDate: isoDate,
+  };
 }
 
-export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireAutoSync = true } = {}) {
+export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireAutoSync = true, forceOverwrite = false } = {}) {
   const cfg = await getSupabaseConfig();
   if (!cfg.url || !cfg.key) return { ok: false, skipped: true, reason: "unconfigured" };
   if (requireAutoSync && !cfg.autoSync) return { ok: false, skipped: true, reason: "autosync_disabled" };
@@ -358,17 +507,90 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
   const fallbackIso = parseIsoOrNull(workDate);
   let updatedCount = 0;
   let parcelCount = 0;
+  let skippedAlreadySaved = 0;
   const nowIso = new Date().toISOString();
+
+  // Group lookups by workDate to avoid redundant queries
+  const existingByDateCache = new Map();
+  const getDbRowsForDate = async (dIso) => {
+    if (existingByDateCache.has(dIso)) return existingByDateCache.get(dIso);
+    try {
+      const q = new URLSearchParams();
+      q.set("select", "work_date,rider_key,tournee_key,tournee_id,total_colis,livree,non_livree,non_delivered_parcels");
+      q.append("work_date", `eq.${dIso}`);
+      const res = await supabaseRequest(cfg, `${SUPABASE_TABLE}?${q.toString()}`, { method: "GET" });
+      const arr = Array.isArray(res) ? res : [];
+      existingByDateCache.set(dIso, arr);
+      return arr;
+    } catch (_) {
+      existingByDateCache.set(dIso, []);
+      return [];
+    }
+  };
 
   for (const [keyName, entry] of Object.entries(ridersMap || {})) {
     if (!entry || typeof entry !== "object" || entry.fromCache) continue;
     const rIso = parseIsoOrNull(entry.dateIso || entry.date) || fallbackIso;
-    const riderName = String(entry.livreur || keyName || "").replace(/\s+/g, " ").trim();
-    const rKey = normalizeRiderKey(riderName);
-    const tKey = normalizeTourneeKey(entry.tourneeId);
+    let riderName = String(entry.livreur || keyName || "").replace(/\s+/g, " ").trim();
+    let rKey = normalizeRiderKey(riderName);
+    let tKey = normalizeTourneeKey(entry.tourneeId);
     if (!rIso || !rKey) continue;
 
+    // Check existing DB row for (rIso, rKey) or (rIso, tKey) to resolve placeholders & prevent duplicates
+    const dbRows = !forceOverwrite || isPlaceholderRiderName(riderName) ? await getDbRowsForDate(rIso) : [];
+    if (isPlaceholderRiderName(riderName)) {
+      const realByTournee =
+        tKey !== "NONE"
+          ? dbRows.find((row) => normalizeTourneeKey(row.tournee_key || row.tournee_id) === tKey && !isPlaceholderRiderName(row.rider_name || row.rider_key))
+          : null;
+      if (realByTournee) {
+        riderName = String(realByTournee.rider_name || realByTournee.rider_key).replace(/\s+/g, " ").trim();
+        rKey = normalizeRiderKey(riderName);
+      } else {
+        // Never insert fake "N° Tournee : ..." rows into DB
+        continue;
+      }
+    }
+
     const cleanParcels = cleanParcelsArray(entry.parcels || [], rIso, entry.tourneeId);
+
+    const sameRiderRows = dbRows.filter((row) => normalizeRiderKey(row.rider_key || row.rider_name) === rKey);
+    const exactMatch =
+      sameRiderRows.find((row) => normalizeTourneeKey(row.tournee_key || row.tournee_id) === tKey) ||
+      (sameRiderRows.length > 0 && tKey === "NONE" ? sameRiderRows[0] : null);
+
+    if (exactMatch) {
+      const hadExplicitTournee = tKey !== "NONE";
+      if (tKey === "NONE" && exactMatch.tournee_key && exactMatch.tournee_key !== "NONE") {
+        tKey = exactMatch.tournee_key;
+      }
+      const dbParcels = Array.isArray(exactMatch.non_delivered_parcels) ? exactMatch.non_delivered_parcels : [];
+      const dbSig = dbParcels.map((p) => `${p.colis}:${p.statut}:${p.raisonAnnulation || ""}`).sort().join("|");
+      const incSig = cleanParcels.map((p) => `${p.colis}:${p.statut}:${p.raisonAnnulation || ""}`).sort().join("|");
+      const isStaleLowerDelivered =
+        typeof entry.deliveredCount === "number" &&
+        entry.deliveredCount < (Number(exactMatch.livree) || 0);
+      const emptyBlock =
+        cleanParcels.length === 0 &&
+        dbParcels.length > 0 &&
+        (!hadExplicitTournee || isStaleLowerDelivered);
+
+      if (!forceOverwrite && dbParcels.length > 0 && (dbSig === incSig || emptyBlock)) {
+        skippedAlreadySaved++;
+        continue;
+      }
+    } else if (!forceOverwrite && sameRiderRows.length > 0 && tKey !== "NONE") {
+      const noneRow = sameRiderRows.find((row) => normalizeTourneeKey(row.tournee_key || row.tournee_id) === "NONE");
+      if (noneRow) {
+        // Same rider already exists on that day with NONE -> check if identical parcels
+        const dbParcels = Array.isArray(noneRow.non_delivered_parcels) ? noneRow.non_delivered_parcels : [];
+        if (dbParcels.length > 0 && cleanParcels.length <= dbParcels.length) {
+          skippedAlreadySaved++;
+          continue;
+        }
+      }
+    }
+
     let a = 0;
     let c = 0;
     cleanParcels.forEach((p) => {
@@ -431,7 +653,7 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
     parcelCount += cleanParcels.length;
   }
 
-  return { ok: true, count: updatedCount, parcelCount };
+  return { ok: true, count: updatedCount, parcelCount, skippedAlreadySaved };
 }
 
 export async function searchMarjaneInSupabase({ dateFrom = "", dateTo = "", riderQuery = "", tourneeQuery = "", parcelQuery = "", limit = 500 } = {}) {
@@ -459,10 +681,73 @@ export async function searchMarjaneInSupabase({ dateFrom = "", dateTo = "", ride
     params.append("tournee_id", `ilike.*${tClean}*`);
   }
   params.set("order", "work_date.desc,rider_name.asc");
-  params.set("limit", String(limit));
 
-  const rawRows = await supabaseRequest(cfg, `${SUPABASE_TABLE}?${params.toString()}`, { method: "GET" });
-  const rows = Array.isArray(rawRows) ? rawRows : [];
+  const maxTotal = Math.max(1, Number(limit) || 500);
+  const pageSize = Math.min(1000, maxTotal);
+  let rows = [];
+  let offset = 0;
+  while (rows.length < maxTotal) {
+    const pParams = new URLSearchParams(params);
+    const take = Math.min(pageSize, maxTotal - rows.length);
+    pParams.set("limit", String(take));
+    if (offset > 0) pParams.set("offset", String(offset));
+    const chunk = await supabaseRequest(cfg, `${SUPABASE_TABLE}?${pParams.toString()}`, { method: "GET" });
+    const list = Array.isArray(chunk) ? chunk : [];
+    rows = rows.concat(list);
+    if (list.length < take) break;
+    offset += list.length;
+  }
+
+  // Deduplicate exact (work_date, rider_key, tournee_key) AND collapse same-day 'NONE' rows when a real tournee exists
+  const seenKeyMap = new Map();
+  for (const r of rows) {
+    const dk = `${parseIsoOrNull(r.work_date) || r.work_date}::${normalizeRiderKey(r.rider_key || r.rider_name)}::${normalizeTourneeKey(r.tournee_key || r.tournee_id)}`;
+    const prev = seenKeyMap.get(dk);
+    if (!prev || String(r.updated_at || "") >= String(prev.updated_at || "")) {
+      seenKeyMap.set(dk, r);
+    }
+  }
+  const byDayRider = new Map();
+  for (const r of seenKeyMap.values()) {
+    const dayRk = `${parseIsoOrNull(r.work_date) || r.work_date}::${normalizeRiderKey(r.rider_key || r.rider_name)}`;
+    if (!byDayRider.has(dayRk)) byDayRider.set(dayRk, []);
+    byDayRider.get(dayRk).push(r);
+  }
+  const afterRiderPass = [];
+  for (const list of byDayRider.values()) {
+    if (list.length <= 1) {
+      afterRiderPass.push(...list);
+      continue;
+    }
+    const realTourneeRows = list.filter((x) => normalizeTourneeKey(x.tournee_key || x.tournee_id) !== "NONE");
+    if (realTourneeRows.length > 0) {
+      afterRiderPass.push(...realTourneeRows);
+    } else {
+      afterRiderPass.push(list[0]);
+    }
+  }
+  // Also collapse same (work_date, tournee_key !== 'NONE') where a real rider name exists alongside a placeholder like "N° Tournee : ..."
+  const byDayTournee = new Map();
+  const dedupedRows = [];
+  for (const r of afterRiderPass) {
+    const tKey = normalizeTourneeKey(r.tournee_key || r.tournee_id);
+    if (tKey === "NONE") {
+      dedupedRows.push(r);
+      continue;
+    }
+    const dtKey = `${parseIsoOrNull(r.work_date) || r.work_date}::${tKey}`;
+    if (!byDayTournee.has(dtKey)) byDayTournee.set(dtKey, []);
+    byDayTournee.get(dtKey).push(r);
+  }
+  for (const list of byDayTournee.values()) {
+    if (list.length <= 1) {
+      dedupedRows.push(...list);
+      continue;
+    }
+    const realNameRows = list.filter((x) => !isPlaceholderRiderName(x.rider_name || x.rider_key));
+    dedupedRows.push(...(realNameRows.length > 0 ? realNameRows : [list[0]]));
+  }
+  rows = dedupedRows;
 
   const normSearch = (s) => String(s || "").replace(/\s+/g, " ").trim().toLowerCase();
   const pQ = normSearch(parcelQuery);
@@ -599,5 +884,272 @@ export async function fetchDayArchiveFromSupabase(dateIso) {
     rows,
     deliveryBoys: mapMarjaneRowsToDeliveryBoys(rows),
     nonDeliveredMap: mapMarjaneRowsToNonDeliveredMap(rows),
+  };
+}
+
+export async function deduplicateMarjaneInSupabase() {
+  const cfg = await getSupabaseConfig();
+  if (!cfg.url || !cfg.key) {
+    return { ok: false, skipped: true, reason: "unconfigured", message: "Configurez Supabase d'abord." };
+  }
+
+  const rows = [];
+  let offset = 0;
+  const pageSize = 1000;
+  for (let page = 0; page < 10; page++) {
+    const p = new URLSearchParams();
+    p.set(
+      "select",
+      "id,work_date,rider_name,rider_key,tournee_id,tournee_key,total_colis,livree,non_livree,ajourne,annule,retour_recupere,retour_non_recupere,delivery_rate,non_delivered_parcels,updated_at"
+    );
+    p.set("order", "work_date.asc,updated_at.desc");
+    p.set("limit", String(pageSize));
+    if (offset > 0) p.set("offset", String(offset));
+    const chunk = await supabaseRequest(cfg, `${SUPABASE_TABLE}?${p.toString()}`, { method: "GET" });
+    const list = Array.isArray(chunk) ? chunk : [];
+    rows.push(...list);
+    if (list.length < pageSize) break;
+    offset += list.length;
+  }
+
+  const rowScore = (r) => {
+    const realNameBonus = !isPlaceholderRiderName(r.rider_name || r.rider_key) ? 100000 : 0;
+    const tReal = normalizeTourneeKey(r.tournee_key || r.tournee_id) !== "NONE" ? 10000 : 0;
+    const pLen = Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels.length : 0;
+    return realNameBonus + tReal + pLen * 50 + (Number(r.total_colis) || 0) + (Number(r.livree) || 0) + (Number(r.ajourne) || 0) + (Number(r.annule) || 0);
+  };
+
+  const buildRowPatchQuery = (r) => {
+    const p = new URLSearchParams();
+    if (r.id !== undefined && r.id !== null) {
+      p.append("id", `eq.${r.id}`);
+    } else {
+      p.append("work_date", `eq.${parseIsoOrNull(r.work_date) || r.work_date}`);
+      p.append("rider_key", `eq.${normalizeRiderKey(r.rider_key || r.rider_name)}`);
+      p.append("tournee_key", `eq.${normalizeTourneeKey(r.tournee_key || r.tournee_id)}`);
+    }
+    return p.toString();
+  };
+
+  const mergeWinnerFields = (winner, allInGroup, forceWinnerDateIso = null) => {
+    const targetIso = forceWinnerDateIso || parseIsoOrNull(winner.work_date) || winner.work_date;
+    const targetTid = winner.tournee_id || (winner.tournee_key !== "NONE" ? winner.tournee_key : null);
+
+    let maxTotal = Number(winner.total_colis) || 0;
+    let maxLivree = Number(winner.livree) || 0;
+    let maxRetRec = Number(winner.retour_recupere) || 0;
+    let maxRetNon = Number(winner.retour_non_recupere) || 0;
+
+    const parcelsByCode = new Map();
+    const ingestParcels = (list) => {
+      const cleaned = cleanParcelsArray(list || [], targetIso, targetTid);
+      for (const cp of cleaned) {
+        if (!cp?.colis) continue;
+        parcelsByCode.set(cp.colis.toUpperCase(), { ...parcelsByCode.get(cp.colis.toUpperCase()), ...cp });
+      }
+    };
+
+    ingestParcels(winner.non_delivered_parcels);
+    for (const r of allInGroup) {
+      if (r === winner) continue;
+      maxTotal = Math.max(maxTotal, Number(r.total_colis) || 0);
+      maxLivree = Math.max(maxLivree, Number(r.livree) || 0);
+      maxRetRec = Math.max(maxRetRec, Number(r.retour_recupere) || 0);
+      maxRetNon = Math.max(maxRetNon, Number(r.retour_non_recupere) || 0);
+      ingestParcels(r.non_delivered_parcels);
+    }
+
+    const mergedParcels = Array.from(parcelsByCode.values());
+    let aj = Number(winner.ajourne) || 0;
+    let an = Number(winner.annule) || 0;
+    if (mergedParcels.length > 0) {
+      aj = 0;
+      an = 0;
+      mergedParcels.forEach((p) => {
+        if (p.category === "annule") an++;
+        else aj++;
+      });
+    } else {
+      for (const r of allInGroup) {
+        aj = Math.max(aj, Number(r.ajourne) || 0);
+        an = Math.max(an, Number(r.annule) || 0);
+      }
+    }
+    const maxNonLiv = Math.max(Number(winner.non_livree) || 0, mergedParcels.length, aj + an);
+    const rate = maxTotal > 0 ? Number(((maxLivree / maxTotal) * 100).toFixed(2)) : 0;
+
+    return {
+      total_colis: maxTotal,
+      livree: maxLivree,
+      non_livree: maxNonLiv,
+      ajourne: aj,
+      annule: an,
+      retour_recupere: maxRetRec,
+      retour_non_recupere: maxRetNon,
+      delivery_rate: rate,
+      non_delivered_parcels: mergedParcels,
+      updated_at: new Date().toISOString(),
+    };
+  };
+
+  let deletedDuplicates = 0;
+  let mergedGroups = 0;
+  const deletedKeys = new Set();
+  const rowIdentity = (r) =>
+    r.id !== undefined && r.id !== null
+      ? `id:${r.id}`
+      : `${parseIsoOrNull(r.work_date)}::${normalizeRiderKey(r.rider_key || r.rider_name)}::${normalizeTourneeKey(r.tournee_key || r.tournee_id)}`;
+
+  // Pass 0: Collapse same-day identical tournee_key rows across different rider_keys
+  // (e.g. "N° Tournee : 220071629" + "HOUROUROU HICHAM" sharing tournee #68990 on the same work_date)
+  const byDayTournee = new Map();
+  const rowsAfterPass0 = [];
+  for (const r of rows) {
+    const wIso = parseIsoOrNull(r.work_date) || r.work_date;
+    const tKey = normalizeTourneeKey(r.tournee_key || r.tournee_id);
+    if (!wIso || tKey === "NONE") {
+      rowsAfterPass0.push(r);
+      continue;
+    }
+    const gKey = `${wIso}::${tKey}`;
+    if (!byDayTournee.has(gKey)) byDayTournee.set(gKey, []);
+    byDayTournee.get(gKey).push(r);
+  }
+  for (const group of byDayTournee.values()) {
+    if (group.length <= 1) {
+      rowsAfterPass0.push(...group);
+      continue;
+    }
+    const sorted = [...group].sort((a, b) => rowScore(b) - rowScore(a));
+    const winner = sorted[0];
+    const patchData = mergeWinnerFields(winner, sorted);
+    await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(winner)}`, {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify(patchData),
+    });
+    rowsAfterPass0.push({ ...winner, ...patchData });
+
+    for (let i = 1; i < sorted.length; i++) {
+      const loser = sorted[i];
+      await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(loser)}`, {
+        method: "DELETE",
+        headers: { Prefer: "return=minimal" },
+      });
+      deletedKeys.add(rowIdentity(loser));
+      deletedDuplicates++;
+    }
+    mergedGroups++;
+  }
+
+  // Pass 1: Collapse same-day rider duplicates (e.g. 'NONE' vs real tournee_id, or multiple teammate inserts)
+  const byDayRider = new Map();
+  for (const r of rowsAfterPass0) {
+    if (deletedKeys.has(rowIdentity(r))) continue;
+    const wIso = parseIsoOrNull(r.work_date) || r.work_date;
+    const rk = normalizeRiderKey(r.rider_key || r.rider_name);
+    if (!wIso || !rk) continue;
+    const gKey = `${wIso}::${rk}`;
+    if (!byDayRider.has(gKey)) byDayRider.set(gKey, []);
+    byDayRider.get(gKey).push(r);
+  }
+
+  const survivors = [];
+  for (const group of byDayRider.values()) {
+    if (group.length <= 1) {
+      survivors.push(...group);
+      continue;
+    }
+    const sorted = [...group].sort((a, b) => rowScore(b) - rowScore(a));
+    const winner = sorted[0];
+    const patchData = mergeWinnerFields(winner, sorted);
+    await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(winner)}`, {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify(patchData),
+    });
+    const updatedWinner = { ...winner, ...patchData };
+    survivors.push(updatedWinner);
+
+    for (let i = 1; i < sorted.length; i++) {
+      const loser = sorted[i];
+      await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(loser)}`, {
+        method: "DELETE",
+        headers: { Prefer: "return=minimal" },
+      });
+      deletedKeys.add(rowIdentity(loser));
+      deletedDuplicates++;
+    }
+    mergedGroups++;
+  }
+
+  // Pass 2: Collapse cross-day identical tournee_id leaks (same rider_key + same non-NONE tournee_key on 2+ dates with identical counts or matching parcel date)
+  const byRiderTournee = new Map();
+  for (const r of survivors) {
+    if (deletedKeys.has(rowIdentity(r))) continue;
+    const rk = normalizeRiderKey(r.rider_key || r.rider_name);
+    const tk = normalizeTourneeKey(r.tournee_key || r.tournee_id);
+    if (!rk || !tk || tk === "NONE") continue;
+    const k = `${rk}::${tk}`;
+    if (!byRiderTournee.has(k)) byRiderTournee.set(k, []);
+    byRiderTournee.get(k).push(r);
+  }
+
+  for (const group of byRiderTournee.values()) {
+    if (group.length <= 1) continue;
+    // Check if counts are identical across dates OR parcels point to one clear date
+    const first = group[0];
+    const sameCounts = group.every(
+      (x) =>
+        Number(x.total_colis) === Number(first.total_colis) &&
+        Number(x.livree) === Number(first.livree) &&
+        Number(x.non_livree) === Number(first.non_livree)
+    );
+    const explicitParcelIsoCounts = new Map();
+    group.forEach((x) => {
+      (Array.isArray(x.non_delivered_parcels) ? x.non_delivered_parcels : []).forEach((p) => {
+        const pi = parseIsoOrNull(p?.dateIso || p?.date);
+        if (pi) explicitParcelIsoCounts.set(pi, (explicitParcelIsoCounts.get(pi) || 0) + 1);
+      });
+    });
+    if (!sameCounts && explicitParcelIsoCounts.size !== 1) continue;
+
+    let preferredIso = Array.from(explicitParcelIsoCounts.keys())[0] || null;
+    const sorted = [...group].sort((a, b) => {
+      const aMatch = preferredIso && parseIsoOrNull(a.work_date) === preferredIso ? 1 : 0;
+      const bMatch = preferredIso && parseIsoOrNull(b.work_date) === preferredIso ? 1 : 0;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+      // Otherwise prefer earliest date (original tournee day before leak on next day)
+      const da = parseIsoOrNull(a.work_date) || "";
+      const db = parseIsoOrNull(b.work_date) || "";
+      if (da !== db) return da.localeCompare(db);
+      return rowScore(b) - rowScore(a);
+    });
+
+    const winner = sorted[0];
+    const winIso = parseIsoOrNull(winner.work_date) || winner.work_date;
+    const patchData = mergeWinnerFields(winner, sorted, winIso);
+    await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(winner)}`, {
+      method: "PATCH",
+      headers: { Prefer: "return=minimal" },
+      body: JSON.stringify(patchData),
+    });
+
+    for (let i = 1; i < sorted.length; i++) {
+      const loser = sorted[i];
+      await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(loser)}`, {
+        method: "DELETE",
+        headers: { Prefer: "return=minimal" },
+      });
+      deletedDuplicates++;
+    }
+    mergedGroups++;
+  }
+
+  return {
+    ok: true,
+    scannedRows: rows.length,
+    mergedGroups,
+    deletedDuplicates,
   };
 }

@@ -5,6 +5,7 @@ import {
   saveRidersDayToSupabase,
   saveNonDeliveredToSupabase,
   searchMarjaneInSupabase,
+  deduplicateMarjaneInSupabase,
   fetchDayArchiveFromSupabase,
   mapMarjaneRowsToDeliveryBoys,
   mapMarjaneRowsToNonDeliveredMap,
@@ -120,13 +121,26 @@ chrome.runtime.onMessage.addListener((request, sender) => {
 
           const parcelsMap = new Map();
           (baseData.parcels || []).forEach((p) => {
-            if (p && p.colis) parcelsMap.set(p.colis.toUpperCase(), p);
+            if (!p || !p.colis) return;
+            const pIso = parseIsoDateOrNull(p.date);
+            if (pIso && pIso !== dateIso) return;
+            const pTid = p.tourneeId && p.tourneeId !== "N/A" ? String(p.tourneeId).trim() : "";
+            if (tidStr && pTid && pTid !== tidStr) return;
+            parcelsMap.set(p.colis.toUpperCase(), p);
           });
           parcels.forEach((p) => {
-            if (p && p.colis) {
-              const key = p.colis.toUpperCase();
-              parcelsMap.set(key, { ...parcelsMap.get(key), ...p, date: parseIsoDateOrNull(p.date) === dateIso ? p.date : dateFr });
-            }
+            if (!p || !p.colis) return;
+            const pIso = parseIsoDateOrNull(p.date);
+            if (pIso && pIso !== dateIso) return; // Never re-stamp another day's parcel onto dateIso
+            const pTid = p.tourneeId && p.tourneeId !== "N/A" ? String(p.tourneeId).trim() : "";
+            if (tidStr && pTid && pTid !== tidStr) return;
+            const key = p.colis.toUpperCase();
+            parcelsMap.set(key, {
+              ...parcelsMap.get(key),
+              ...p,
+              date: pIso === dateIso ? p.date : dateFr,
+              tourneeId: pTid || tidStr || "N/A",
+            });
           });
           return {
             livreur,
@@ -250,11 +264,18 @@ async function syncLocalArchiveToSupabase({ requireAutoSync = false, force = fal
           const rRes = await saveRidersDayToSupabase(iso, boys, {
             ridersMap: ndMap,
             requireAutoSync: false,
+            forceOverwrite: Boolean(force),
           });
           if (rRes.ok) {
-            syncedRiders += rRes.count || 0;
-            syncedParcels += rRes.parcelCount || 0;
-            touched = true;
+            if (rRes.skipped && rRes.reason === "already_saved_in_db") {
+              skippedDays++;
+              signatures[iso] = sig;
+              signaturesDirty = true;
+            } else {
+              syncedRiders += rRes.count || 0;
+              syncedParcels += rRes.parcelCount || 0;
+              touched = true;
+            }
           } else {
             hadError = true;
           }
@@ -263,11 +284,20 @@ async function syncLocalArchiveToSupabase({ requireAutoSync = false, force = fal
           for (const [k, v] of Object.entries(ndMap)) {
             if (v && typeof v === "object") cleanNd[k] = { ...v, fromCache: false };
           }
-          const pRes = await saveNonDeliveredToSupabase(iso, cleanNd, { requireAutoSync: false });
+          const pRes = await saveNonDeliveredToSupabase(iso, cleanNd, {
+            requireAutoSync: false,
+            forceOverwrite: Boolean(force),
+          });
           if (pRes.ok) {
-            syncedRiders += pRes.count || 0;
-            syncedParcels += pRes.parcelCount || 0;
-            touched = true;
+            if (pRes.count === 0 && (pRes.skippedAlreadySaved || 0) > 0) {
+              skippedDays++;
+              signatures[iso] = sig;
+              signaturesDirty = true;
+            } else {
+              syncedRiders += pRes.count || 0;
+              syncedParcels += pRes.parcelCount || 0;
+              touched = true;
+            }
           } else {
             hadError = true;
           }
@@ -316,6 +346,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           const testRes = await testSupabaseConnection(effectiveCfg);
           let backfill = null;
           if (testRes.ok && effectiveCfg.autoSync !== false) {
+            await ensureDbDeduplicatedOnce().catch(() => null);
             backfill = await syncLocalArchiveToSupabase({ requireAutoSync: true, force: false });
           }
           sendResponse({ ...testRes, saved: true, config: effectiveCfg, backfill });
@@ -328,6 +359,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
         case "dbSaveRidersDay": {
           const res = await saveRidersDayToSupabase(request.dateIso, request.deliveryBoys, {
+            ridersMap: request.ridersMap || null,
             requireAutoSync: request.requireAutoSync !== false,
           });
           sendResponse(res);
@@ -371,6 +403,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           const ridersMap = mapMarjaneRowsToNonDeliveredMap(rows);
           const deliveryBoys = mapMarjaneRowsToDeliveryBoys(rows);
           sendResponse({ ok: true, rows, ridersMap, deliveryBoys });
+          return;
+        }
+        case "dbDeduplicateMarjane": {
+          const res = await deduplicateMarjaneInSupabase();
+          if (res?.ok) {
+            await chrome.storage.local.set({ gofleet_db_dedup_v1_done: true });
+          }
+          sendResponse(res);
           return;
         }
         case "dbFetchDayForCaissier": {
@@ -539,14 +579,14 @@ async function seedExtensionTestDataIfNeeded() {
 async function sanitizeStorageCrossDayPollution() {
   try {
     const res = await chrome.storage.local.get({
-      gofleet_crossday_cleanup_v1_done: false,
+      gofleet_crossday_cleanup_v2_done: false,
       gofleet_non_delivered_history: {},
       gofleet_non_delivered_by_rider: {},
       caissier_history: {},
       deliveryBoys: [],
       deliveryBoysDate: "",
     });
-    if (res.gofleet_crossday_cleanup_v1_done) return false;
+    if (res.gofleet_crossday_cleanup_v2_done) return false;
 
     const nextHistory = {};
     for (const [dateKey, rawDayMap] of Object.entries(res.gofleet_non_delivered_history || {})) {
@@ -611,6 +651,7 @@ async function sanitizeStorageCrossDayPollution() {
 
     await chrome.storage.local.set({
       gofleet_crossday_cleanup_v1_done: true,
+      gofleet_crossday_cleanup_v2_done: true,
       gofleet_non_delivered_history: nextHistory,
       gofleet_non_delivered_by_rider: nextByRider,
       caissier_history: nextCaissier,
@@ -624,9 +665,24 @@ async function sanitizeStorageCrossDayPollution() {
   }
 }
 
+async function ensureDbDeduplicatedOnce() {
+  try {
+    const st = await chrome.storage.local.get({ gofleet_db_dedup_v2_done: false });
+    if (st.gofleet_db_dedup_v2_done) return { skipped: true };
+    const res = await deduplicateMarjaneInSupabase();
+    if (res?.ok) {
+      await chrome.storage.local.set({ gofleet_db_dedup_v2_done: true });
+    }
+    return res;
+  } catch (err) {
+    return { ok: false, message: err?.message || String(err) };
+  }
+}
+
 async function initServiceWorkerStorage() {
   await seedExtensionTestDataIfNeeded();
   await sanitizeStorageCrossDayPollution();
+  await ensureDbDeduplicatedOnce().catch(() => {});
   await syncLocalArchiveToSupabase({ requireAutoSync: true, force: false }).catch(() => {});
 }
 
