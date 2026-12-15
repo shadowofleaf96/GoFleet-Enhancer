@@ -667,11 +667,11 @@ async function sanitizeStorageCrossDayPollution() {
 
 async function ensureDbDeduplicatedOnce() {
   try {
-    const st = await chrome.storage.local.get({ gofleet_db_dedup_v3_done: false });
-    if (st.gofleet_db_dedup_v3_done) return { skipped: true };
+    const st = await chrome.storage.local.get({ gofleet_db_dedup_v4_done: false });
+    if (st.gofleet_db_dedup_v4_done) return { skipped: true };
     const res = await deduplicateMarjaneInSupabase();
     if (res?.ok) {
-      await chrome.storage.local.set({ gofleet_db_dedup_v3_done: true });
+      await chrome.storage.local.set({ gofleet_db_dedup_v4_done: true });
     }
     return res;
   } catch (err) {

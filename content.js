@@ -1334,6 +1334,18 @@ function parseDeliveryBoyRow(row) {
   };
 }
 
+function isCardEncaisse(card) {
+  if (!card) return false;
+  if (card.id === "gofleet-restored-card" || card.classList?.contains("gofleet-history-card-item")) return true;
+  const statusLabels = Array.from(card.querySelectorAll("h6.label, .label.label-inline, [class*='label-inline']"))
+    .filter((el) => String(el.textContent || "").trim().length > 0);
+  if (statusLabels.length === 0) return true;
+  return statusLabels.some((el) => {
+    const t = String(el.textContent || "").replace(/\s+/g, " ").trim();
+    return /\bencaiss[ée]/i.test(t) && !/non[\s-]*encaiss[ée]/i.test(t);
+  });
+}
+
 function parseRidersFromDOM() {
   const rows = document.querySelectorAll(
     ".js-tournee-info-container:not(#gofleet-restored-card):not(#gofleet-history-cards-wrapper .js-tournee-info-container)"
@@ -1343,6 +1355,7 @@ function parseRidersFromDOM() {
 
   rows.forEach((row) => {
     try {
+      if (!isCardEncaisse(row)) return;
       const boy = parseDeliveryBoyRow(row);
       deliveryBoys.push(boy);
       cardsHtml.push(row.outerHTML);
@@ -3088,6 +3101,7 @@ function findRidersOnCaissierPage(root = document) {
   // 1. Look for cards with .js-tournee-info-container
   const cards = Array.from(root.querySelectorAll(".js-tournee-info-container:not(#gofleet-restored-card)"));
   for (const card of cards) {
+    if (!isCardEncaisse(card)) continue;
     let name =
       card.querySelector(".text-dark-75")?.textContent?.trim() ||
       card.getAttribute("data-livreurname")?.trim() ||
@@ -4364,21 +4378,17 @@ function mountCaissierExportButton() {
   }
 }
 
-// Auto-cache non-delivered parcels when on TraitementLivreurExcute page
+// Auto-cache non-delivered parcels when on TraitementLivreurExcute page (only if tournée is Encaissé)
 if (isTraitementLivreurPage()) {
-  setTimeout(() => {
+  const runEncaisseAutoCache = () => {
+    if (!isCardEncaisse(document)) return;
     const data = extractNonDeliveredParcelsFromDOM();
     if (data && data.parcels && data.parcels.length > 0) {
       saveNonDeliveredParcelsToStorage(data);
     }
-  }, 2200);
-
-  setTimeout(() => {
-    const data = extractNonDeliveredParcelsFromDOM();
-    if (data && data.parcels && data.parcels.length > 0) {
-      saveNonDeliveredParcelsToStorage(data);
-    }
-  }, 4500);
+  };
+  setTimeout(runEncaisseAutoCache, 2200);
+  setTimeout(runEncaisseAutoCache, 4500);
 }
 
 // Auto-mount button on Caissier page

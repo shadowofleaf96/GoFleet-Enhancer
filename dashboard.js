@@ -240,7 +240,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (tKey === "NONE" && hasRealTourneeByDateRider.has(`${wDate}::${rKey}`)) {
         return;
       }
-      if (tKey !== "NONE" && isPlaceholderRiderName(rName) && hasRealRiderByDateTournee.has(`${wDate}::${tKey}`)) {
+      if (isPlaceholderRiderName(rName)) {
         return;
       }
       const dk = `${wDate}::${rKey}::${tKey}`;
@@ -277,10 +277,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         anC = pc;
       }
 
-      const nC = Math.max(rawNonLiv, ajC + anC, parcels.length);
+      const nC = rawNonLiv > 0 ? rawNonLiv : Math.max(ajC + anC, parcels.length);
       let lC = Number(r.livree) || 0;
-      if (tC > 0 && nC > 0 && lC + nC > tC) {
-        lC = Math.max(0, tC - nC);
+      if (tC > 0 && rawNonLiv > 0 && lC + rawNonLiv > tC) {
+        lC = Math.max(0, tC - rawNonLiv);
       }
       const rowUnclass = Math.max(0, nC - (ajC + anC));
       if (nC > 0 && parcels.length === 0) {
@@ -1222,9 +1222,9 @@ document.addEventListener("DOMContentLoaded", async () => {
           .sort((aRow, bRow) => String(bRow.work_date).localeCompare(String(aRow.work_date)))
           .map((d) => {
             const dTot = Number(d.total_colis) || 0;
-            const dNon = Math.max(Number(d.non_livree) || 0, Array.isArray(d.non_delivered_parcels) ? d.non_delivered_parcels.length : 0);
+            const dRawNon = Number(d.non_livree) || 0;
             let dLiv = Number(d.livree) || 0;
-            if (dTot > 0 && dNon > 0 && dLiv + dNon > dTot) dLiv = Math.max(0, dTot - dNon);
+            if (dTot > 0 && dRawNon > 0 && dLiv + dRawNon > dTot) dLiv = Math.max(0, dTot - dRawNon);
             const dr = dTot > 0 ? ((dLiv / dTot) * 100).toFixed(1) : "0.0";
             const drCol = Number(dr) >= 80 ? "#059669" : "#e11d48";
             const dAj = typeof d._resolvedAj === "number" ? d._resolvedAj : (Number(d.ajourne) || 0);
@@ -1390,9 +1390,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         dayRows.forEach((r) => {
           const { aj, an } = resolveRowCounts(r);
           const rTot = Number(r.total_colis) || 0;
-          const rNon = Math.max(Number(r.non_livree) || 0, Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels.length : 0);
+          const rRawNon = Number(r.non_livree) || 0;
           let rLiv = Number(r.livree) || 0;
-          if (rTot > 0 && rNon > 0 && rLiv + rNon > rTot) rLiv = Math.max(0, rTot - rNon);
+          if (rTot > 0 && rRawNon > 0 && rLiv + rRawNon > rTot) rLiv = Math.max(0, rTot - rRawNon);
           dTot += rTot;
           dLiv += rLiv;
           dAj += aj;
@@ -1403,9 +1403,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         const rowsHtml = dayRows
           .map((r, idx) => {
             const rTot = Number(r.total_colis) || 0;
-            const rNon = Math.max(Number(r.non_livree) || 0, Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels.length : 0);
+            const rRawNon = Number(r.non_livree) || 0;
             let rLiv = Number(r.livree) || 0;
-            if (rTot > 0 && rNon > 0 && rLiv + rNon > rTot) rLiv = Math.max(0, rTot - rNon);
+            if (rTot > 0 && rRawNon > 0 && rLiv + rRawNon > rTot) rLiv = Math.max(0, rTot - rRawNon);
             const rr = rTot > 0 ? ((rLiv / rTot) * 100).toFixed(1) : "0.0";
             const { aj, an, parcels } = resolveRowCounts(r);
             const uid = `day_${dateIso}_${idx}`;
@@ -2136,9 +2136,9 @@ document.addEventListener("DOMContentLoaded", async () => {
         const agg = byRider.get(key);
         if (r.work_date) agg.datesSet.add(r.work_date);
         const rTot = Number(r.total_colis) || 0;
-        const rNon = Math.max(Number(r.non_livree) || 0, Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels.length : 0);
+        const rRawNon = Number(r.non_livree) || 0;
         let rLiv = Number(r.livree) || 0;
-        if (rTot > 0 && rNon > 0 && rLiv + rNon > rTot) rLiv = Math.max(0, rTot - rNon);
+        if (rTot > 0 && rRawNon > 0 && rLiv + rRawNon > rTot) rLiv = Math.max(0, rTot - rRawNon);
         agg.total_colis += rTot;
         agg.livree += rLiv;
         agg.ajourne += Number(r.ajourne) || 0;

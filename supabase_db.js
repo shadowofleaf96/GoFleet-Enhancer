@@ -978,9 +978,13 @@ export async function deduplicateMarjaneInSupabase() {
         an = Math.max(an, Number(r.annule) || 0);
       }
     }
-    const maxNonLiv = Math.max(Number(winner.non_livree) || 0, mergedParcels.length, aj + an);
-    if (maxTotal > 0 && maxNonLiv > 0 && maxLivree + maxNonLiv > maxTotal) {
-      maxLivree = Math.max(0, maxTotal - maxNonLiv);
+    const rawMaxNonLiv = Math.max(
+      Number(winner.non_livree) || 0,
+      ...allInGroup.map((r) => Number(r.non_livree) || 0)
+    );
+    const maxNonLiv = rawMaxNonLiv > 0 ? rawMaxNonLiv : Math.max(mergedParcels.length, aj + an);
+    if (maxTotal > 0 && rawMaxNonLiv > 0 && maxLivree + rawMaxNonLiv > maxTotal) {
+      maxLivree = Math.max(0, maxTotal - rawMaxNonLiv);
     }
     const rate = maxTotal > 0 ? Number(((maxLivree / maxTotal) * 100).toFixed(2)) : 0;
 
@@ -1152,24 +1156,33 @@ export async function deduplicateMarjaneInSupabase() {
     mergedGroups++;
   }
 
-  // Pass 3: Repair any surviving row where livree + non_livree > total_colis
+  // Pass 3: Delete any remaining orphan placeholder rows ("N° Tournee : ...") that had no real rider match,
+  // and repair any surviving row where livree + non_livree > total_colis
   // (e.g. stale livree=9 alongside 11 extracted non-delivered parcels on total_colis=18 -> livree=7, 38.89%)
   let repairedRows = 0;
   for (const r of rows) {
     if (deletedKeys.has(rowIdentity(r))) continue;
+    if (isPlaceholderRiderName(r.rider_name || r.rider_key)) {
+      await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(r)}`, {
+        method: "DELETE",
+        headers: { Prefer: "return=minimal" },
+      });
+      deletedKeys.add(rowIdentity(r));
+      deletedDuplicates++;
+      continue;
+    }
     const tC = Number(r.total_colis) || 0;
-    const pLen = Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels.length : 0;
-    const nC = Math.max(Number(r.non_livree) || 0, pLen);
+    const rawNonLiv = Number(r.non_livree) || 0;
     const lC = Number(r.livree) || 0;
-    if (tC > 0 && nC > 0 && lC + nC > tC) {
-      const fixedLivree = Math.max(0, tC - nC);
+    if (tC > 0 && rawNonLiv > 0 && lC + rawNonLiv > tC) {
+      const fixedLivree = Math.max(0, tC - rawNonLiv);
       const fixedRate = Number(((fixedLivree / tC) * 100).toFixed(2));
       await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(r)}`, {
         method: "PATCH",
         headers: { Prefer: "return=minimal" },
         body: JSON.stringify({
           livree: fixedLivree,
-          non_livree: nC,
+          non_livree: rawNonLiv,
           delivery_rate: fixedRate,
           updated_at: new Date().toISOString(),
         }),
