@@ -14,7 +14,8 @@
     "declarativeNetRequest",
     "declarativeNetRequestWithHostAccess",
     "notifications",
-    "tabs"
+    "tabs",
+    "alarms"
   ],
   "host_permissions": [
     "*://*/*"

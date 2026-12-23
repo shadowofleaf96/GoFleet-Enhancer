@@ -1,12 +1,76 @@
 // Unified Supabase PostgREST client for GoFleet Enhancer ("marjane" table, MV3 ES module)
 
 export const SUPABASE_TABLE = "marjane";
+export const DEFAULT_CITY = "mohammedia";
 
 export const SUPABASE_CONFIG_KEYS = {
   url: "gofleet_supabase_url",
   key: "gofleet_supabase_anon_key",
   autoSync: "gofleet_supabase_auto_sync",
+  city: "gofleet_city",
 };
+
+export function normalizeCity(rawCity, { allowAll = false, fallback = DEFAULT_CITY } = {}) {
+  const s = String(rawCity || "").trim().toLowerCase();
+  if (allowAll && (s === "all" || s === "toutes" || s === "tous" || s === "*")) return "ALL";
+  if (s === "casablanca" || s === "casa" || s === "gof") return "casablanca";
+  if (s === "mohammedia" || s === "mh" || s === "gmh") return "mohammedia";
+  return fallback;
+}
+
+export function formatCityLabel(city) {
+  const c = normalizeCity(city, { allowAll: true });
+  if (c === "ALL") return "Toutes les villes";
+  return c === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)";
+}
+
+export function detectCityFromParcels(parcelsOrMap, fallbackCity = DEFAULT_CITY) {
+  const fb = normalizeCity(fallbackCity);
+  const parcels = [];
+  if (Array.isArray(parcelsOrMap)) {
+    parcels.push(...parcelsOrMap);
+  } else if (parcelsOrMap && typeof parcelsOrMap === "object") {
+    for (const v of Object.values(parcelsOrMap)) {
+      if (v && Array.isArray(v.parcels)) parcels.push(...v.parcels);
+    }
+  }
+  let gofCount = 0;
+  let gmhCount = 0;
+  for (const p of parcels) {
+    const code = String(p?.colis || p || "").trim().toUpperCase();
+    if (!code) continue;
+    if (code.startsWith("GOF")) gofCount++;
+    else if (code.startsWith("GMH")) gmhCount++;
+  }
+  if (gofCount > 0 && gmhCount === 0) return "casablanca";
+  if (gmhCount > 0 && gofCount === 0) return "mohammedia";
+  return fb;
+}
+
+const cityColumnSupportCache = new Map();
+
+export function resetSchemaProbeCache() {
+  cityColumnSupportCache.clear();
+}
+
+export async function hasMarjaneCityColumn(cfg) {
+  if (!cfg?.url || !cfg?.key) return false;
+  if (cityColumnSupportCache.has(cfg.url)) {
+    return cityColumnSupportCache.get(cfg.url);
+  }
+  try {
+    await supabaseRequest(cfg, `${SUPABASE_TABLE}?select=city&limit=1`, { method: "GET" });
+    cityColumnSupportCache.set(cfg.url, true);
+    return true;
+  } catch (err) {
+    const msg = String(err?.message || err).toLowerCase();
+    if (msg.includes("city") && (msg.includes("does not exist") || msg.includes("schema cache") || msg.includes("400"))) {
+      cityColumnSupportCache.set(cfg.url, false);
+      return false;
+    }
+    return false;
+  }
+}
 
 export function normalizeSupabaseUrl(rawUrl) {
   let u = String(rawUrl || "").trim().replace(/\/+$/, "");
@@ -56,6 +120,85 @@ function classifyParcelCat(parcel) {
   return "ajourne";
 }
 
+function cleanPhoneNumber(raw) {
+  const s = String(raw || "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&amp;/gi, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s) return "";
+  const m = s.match(/(?:\+212|00212|0)[\s.-]*[5-7](?:[\s.-]*\d){8}/);
+  if (m) return m[0].replace(/[\s.-]+/g, "");
+  return s.replace(/^(?:📞|t[ée]l(?:[ée]phone)?|phone)\s*[:：]?\s*/gi, "").trim();
+}
+
+function cleanAddressValue(raw) {
+  const s = String(raw || "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&amp;/gi, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s) return "";
+  if (/^(?:prix|montant|crbt|client|t[ée]l(?:[ée]phone)?|phone|livreur|statut|motif|raison)\s*[:：]/i.test(s)) {
+    return "";
+  }
+  return s;
+}
+
+function parcelInfoEnrichesExisting(incParcels, dbParcels) {
+  if (!Array.isArray(incParcels) || incParcels.length === 0) return false;
+  const dbMap = new Map();
+  (Array.isArray(dbParcels) ? dbParcels : []).forEach((p) => {
+    if (p && p.colis) dbMap.set(String(p.colis).trim().toUpperCase(), p);
+  });
+  for (const p of incParcels) {
+    if (!p || !p.colis) continue;
+    const prev = dbMap.get(String(p.colis).trim().toUpperCase());
+    if (!prev) return true;
+    const incClient = String(p.client || "").trim();
+    const prevClient = String(prev.client || "").trim();
+    const incPhone = cleanPhoneNumber(p.telephone);
+    const prevPhone = cleanPhoneNumber(prev.telephone);
+    const incPrix = String(p.prix || "").trim();
+    const prevPrix = String(prev.prix || "").trim();
+    const incAddr = cleanAddressValue(p.adresse);
+    const prevAddr = cleanAddressValue(prev.adresse);
+    if ((incClient && !prevClient) || (incPhone && !prevPhone) || (incPrix && !prevPrix) || (incAddr && !prevAddr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function mergeParcelListsPreservingDetails(dbParcels, incParcels) {
+  const out = new Map();
+  const ingest = (list) => {
+    (Array.isArray(list) ? list : []).forEach((p) => {
+      if (!p || !p.colis) return;
+      const code = String(p.colis).trim().toUpperCase();
+      const prev = out.get(code) || {};
+      const nextPhone = cleanPhoneNumber(p.telephone) || cleanPhoneNumber(prev.telephone);
+      out.set(code, {
+        ...prev,
+        ...p,
+        colis: code,
+        client: String(p.client || "").trim() || String(prev.client || "").trim(),
+        telephone: nextPhone,
+        prix: String(p.prix || "").trim() || String(prev.prix || "").trim(),
+        adresse: cleanAddressValue(p.adresse) || cleanAddressValue(prev.adresse),
+        raisonAnnulation: String(p.raisonAnnulation || "").trim() || String(prev.raisonAnnulation || "").trim(),
+      });
+    });
+  };
+  ingest(dbParcels);
+  ingest(incParcels);
+  return Array.from(out.values());
+}
+
 function cleanParcelsArray(parcels, targetIso, targetTourneeId) {
   const list = Array.isArray(parcels) ? parcels : [];
   const tKey = normalizeTourneeKey(targetTourneeId);
@@ -91,8 +234,8 @@ function cleanParcelsArray(parcels, targetIso, targetTourneeId) {
       tourneeId: pTid !== "NONE" ? pTid : (tKey !== "NONE" ? tKey : "N/A"),
       livreur: String(p.livreur || "").trim(),
       client: String(p.client || "").trim(),
-      telephone: String(p.telephone || "").trim(),
-      adresse: String(p.adresse || "").trim(),
+      telephone: cleanPhoneNumber(p.telephone),
+      adresse: cleanAddressValue(p.adresse),
       prix: String(p.prix || "").trim(),
     });
   }
@@ -110,13 +253,14 @@ export async function getLocalEnvConfig() {
             url: normalizeSupabaseUrl(json.SUPABASE_URL || json.url || ""),
             key: String(json.SUPABASE_KEY || json.SUPABASE_ANON_KEY || json.key || "").trim(),
             autoSync: json.SUPABASE_AUTO_SYNC !== false,
+            city: normalizeCity(json.CITY || json.GOFLEET_CITY || json.city || "", { fallback: "" }),
             geminiApiKey: String(json.GEMINI_API_KEY || json.geminiApiKey || "").trim(),
           };
         }
       }
     }
   } catch (_) {}
-  return { url: "", key: "", autoSync: true, geminiApiKey: "" };
+  return { url: "", key: "", autoSync: true, city: "", geminiApiKey: "" };
 }
 
 export async function getSupabaseConfig() {
@@ -126,16 +270,20 @@ export async function getSupabaseConfig() {
       [SUPABASE_CONFIG_KEYS.url]: "",
       [SUPABASE_CONFIG_KEYS.key]: "",
       [SUPABASE_CONFIG_KEYS.autoSync]: null,
+      [SUPABASE_CONFIG_KEYS.city]: "",
     }),
   ]);
 
   const envReady = Boolean(envCfg.url && envCfg.key);
   const storedAuto = res[SUPABASE_CONFIG_KEYS.autoSync];
+  const storedCity = normalizeCity(res[SUPABASE_CONFIG_KEYS.city], { fallback: "" });
+  const resolvedCity = normalizeCity(storedCity || envCfg.city || DEFAULT_CITY);
   if (envReady) {
     return {
       url: envCfg.url,
       key: envCfg.key,
       autoSync: typeof storedAuto === "boolean" ? storedAuto : envCfg.autoSync !== false,
+      city: resolvedCity,
       source: "env",
       envConfigured: true,
       geminiApiKey: envCfg.geminiApiKey || "",
@@ -149,6 +297,7 @@ export async function getSupabaseConfig() {
     url: sUrl,
     key: sKey,
     autoSync: storedAuto !== false,
+    city: resolvedCity,
     source: sUrl && sKey ? "storage" : "none",
     envConfigured: false,
     geminiApiKey: envCfg.geminiApiKey || "",
@@ -156,16 +305,18 @@ export async function getSupabaseConfig() {
   };
 }
 
-export async function saveSupabaseConfig({ url, key, autoSync } = {}) {
+export async function saveSupabaseConfig({ url, key, autoSync, city } = {}) {
   const envCfg = await getLocalEnvConfig();
+  const nextCity = city ? normalizeCity(city) : normalizeCity(envCfg.city || DEFAULT_CITY);
   if (envCfg.url && envCfg.key) {
-    await chrome.storage.local.set({
-      [SUPABASE_CONFIG_KEYS.autoSync]: autoSync !== false,
-    });
+    const toStore = { [SUPABASE_CONFIG_KEYS.autoSync]: autoSync !== false };
+    if (city) toStore[SUPABASE_CONFIG_KEYS.city] = nextCity;
+    await chrome.storage.local.set(toStore);
     return {
       url: envCfg.url,
       key: envCfg.key,
       autoSync: autoSync !== false,
+      city: nextCity,
       source: "env",
       envConfigured: true,
     };
@@ -173,15 +324,18 @@ export async function saveSupabaseConfig({ url, key, autoSync } = {}) {
 
   const cleanUrl = normalizeSupabaseUrl(url);
   const cleanKey = String(key || "").trim();
-  await chrome.storage.local.set({
+  const toStore = {
     [SUPABASE_CONFIG_KEYS.url]: cleanUrl,
     [SUPABASE_CONFIG_KEYS.key]: cleanKey,
     [SUPABASE_CONFIG_KEYS.autoSync]: autoSync !== false,
-  });
+  };
+  if (city) toStore[SUPABASE_CONFIG_KEYS.city] = nextCity;
+  await chrome.storage.local.set(toStore);
   return {
     url: cleanUrl,
     key: cleanKey,
     autoSync: autoSync !== false,
+    city: nextCity,
     source: cleanUrl && cleanKey ? "storage" : "none",
     envConfigured: false,
   };
@@ -232,7 +386,16 @@ export async function testSupabaseConnection(overrideCfg = null) {
 
   try {
     await supabaseRequest(cfg, `${SUPABASE_TABLE}?select=id&limit=1`, { method: "GET" });
-    return { ok: true, message: "Connexion réussie ! Table 'marjane' prête." };
+    resetSchemaProbeCache();
+    const hasCityCol = await hasMarjaneCityColumn(cfg);
+    return {
+      ok: true,
+      hasCityColumn: hasCityCol,
+      needsCityMigration: !hasCityCol,
+      message: hasCityCol
+        ? "Connexion réussie ! Table 'marjane' (Mohammedia & Casablanca) prête."
+        : "Connexion OK, mais ajoutez la colonne 'city' via 📋 SQL pour séparer Mohammedia / Casablanca.",
+    };
   } catch (err) {
     const msg = String(err.message || err);
     if (msg.includes("404") || msg.toLowerCase().includes("does not exist") || msg.toLowerCase().includes("could not find the table")) {
@@ -246,9 +409,11 @@ export async function testSupabaseConnection(overrideCfg = null) {
   }
 }
 
-export function buildMarjaneRows(workDate, deliveryBoys, ridersMap = null) {
+export function buildMarjaneRows(workDate, deliveryBoys, ridersMap = null, { city = "", includeCity = false } = {}) {
   const isoDate = parseIsoOrNull(workDate);
   if (!isoDate || !Array.isArray(deliveryBoys)) return [];
+
+  const dayCity = detectCityFromParcels(ridersMap, city || DEFAULT_CITY);
 
   const ndByTournee = new Map();
   const ndByRider = new Map();
@@ -286,6 +451,7 @@ export function buildMarjaneRows(workDate, deliveryBoys, ridersMap = null) {
     let annule = nonLivree === 0 ? 0 : Number(boy.annule) || 0;
 
     const row = {
+      ...(includeCity ? { city: dayCity } : {}),
       work_date: isoDate,
       rider_name: riderName,
       rider_key: riderKey,
@@ -338,34 +504,43 @@ export function buildMarjaneRows(workDate, deliveryBoys, ridersMap = null) {
         }
         if (row._hasFullParcels) {
           row.non_delivered_parcels = parcels;
+          if (includeCity && parcels.length > 0) {
+            row.city = detectCityFromParcels(parcels, dayCity);
+          }
         }
       }
     } else if (nonLivree > 0 && !hasExplicitCounts) {
       row._summaryOnlyPreserveDetails = true;
     }
 
-    deduped.set(`${isoDate}::${riderKey}::${tKey}`, row);
+    deduped.set(`${includeCity ? `${row.city}::` : ""}${isoDate}::${riderKey}::${tKey}`, row);
   }
 
   return Array.from(deduped.values());
 }
 
-export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMap = null, requireAutoSync = true, forceOverwrite = false } = {}) {
+export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMap = null, requireAutoSync = true, forceOverwrite = false, city = "" } = {}) {
   const cfg = await getSupabaseConfig();
   if (!cfg.url || !cfg.key) return { ok: false, skipped: true, reason: "unconfigured" };
   if (requireAutoSync && !cfg.autoSync) return { ok: false, skipped: true, reason: "autosync_disabled" };
 
-  const rawRows = buildMarjaneRows(workDate, deliveryBoys, ridersMap);
+  const hasCityCol = await hasMarjaneCityColumn(cfg);
+  const resolvedCity = normalizeCity(city || detectCityFromParcels(ridersMap, cfg.city || DEFAULT_CITY));
+  const rawRows = buildMarjaneRows(workDate, deliveryBoys, ridersMap, { city: resolvedCity, includeCity: hasCityCol });
   if (rawRows.length === 0) return { ok: true, count: 0 };
 
   const isoDate = rawRows[0].work_date;
 
-  // Multi-user duplicate & overwrite protection: fetch existing DB state for isoDate before writing
+  // Multi-user duplicate & overwrite protection: fetch existing DB state for isoDate (+ city) before writing
   let existingDbRows = [];
   if (!forceOverwrite) {
     try {
       const q = new URLSearchParams();
-      q.set("select", "work_date,rider_key,rider_name,tournee_key,tournee_id,total_colis,livree,non_livree,ajourne,annule,non_delivered_parcels");
+      q.set(
+        "select",
+        `${hasCityCol ? "city," : ""}work_date,rider_key,rider_name,tournee_key,tournee_id,total_colis,livree,non_livree,ajourne,annule,non_delivered_parcels`
+      );
+      if (hasCityCol) q.append("city", `eq.${resolvedCity}`);
       q.append("work_date", `eq.${isoDate}`);
       const res = await supabaseRequest(cfg, `${SUPABASE_TABLE}?${q.toString()}`, { method: "GET" });
       if (Array.isArray(res)) existingDbRows = res;
@@ -420,8 +595,17 @@ export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMa
           clean.total_colis > (Number(existing.total_colis) || 0);
         const incFillsMissingDetails =
           (Number(existing.non_livree) || 0) > 0 && dbParcelsLen === 0 && incParcelsLen > 0;
+        const incEnrichesParcelInfo =
+          incParcelsLen > 0 && parcelInfoEnrichesExisting(clean.non_delivered_parcels, existing.non_delivered_parcels);
 
-        if (!incAdvancesProgress && !incFillsMissingDetails) {
+        if (incEnrichesParcelInfo && Array.isArray(existing.non_delivered_parcels) && existing.non_delivered_parcels.length > 0) {
+          clean.non_delivered_parcels = mergeParcelListsPreservingDetails(
+            existing.non_delivered_parcels,
+            clean.non_delivered_parcels
+          );
+        }
+
+        if (!incAdvancesProgress && !incFillsMissingDetails && !incEnrichesParcelInfo) {
           // Day already saved in DB (by current user or teammate) — skip without duplicating or overwriting
           if (dbHasDetails || (clean.total_colis <= (Number(existing.total_colis) || 0) && clean.livree <= (Number(existing.livree) || 0))) {
             skippedAlreadySaved++;
@@ -454,18 +638,36 @@ export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMa
   const withParcels = upsertRows.filter((r) => Array.isArray(r.non_delivered_parcels));
   const withoutParcels = upsertRows.filter((r) => !Array.isArray(r.non_delivered_parcels));
 
+  const upsertBatchWithCityFallback = async (batch) => {
+    const conflictCols = hasCityCol ? "city,work_date,rider_key,tournee_key" : "work_date,rider_key,tournee_key";
+    try {
+      await supabaseRequest(cfg, `${SUPABASE_TABLE}?on_conflict=${conflictCols}`, {
+        method: "POST",
+        headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify(batch),
+      });
+    } catch (err) {
+      if (hasCityCol && String(err?.message || err).includes("on_conflict")) {
+        await supabaseRequest(cfg, `${SUPABASE_TABLE}?on_conflict=work_date,rider_key,tournee_key`, {
+          method: "POST",
+          headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+          body: JSON.stringify(batch),
+        });
+      } else {
+        throw err;
+      }
+    }
+  };
+
   for (const batch of [withParcels, withoutParcels]) {
     if (batch.length === 0) continue;
-    await supabaseRequest(cfg, `${SUPABASE_TABLE}?on_conflict=work_date,rider_key,tournee_key`, {
-      method: "POST",
-      headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-      body: JSON.stringify(batch),
-    });
+    await upsertBatchWithCityFallback(batch);
   }
 
   // For summary-only rows where non_livree > 0 and ajourne/annule weren't parsed yet, PATCH existing row without wiping ajourne/annule/parcels
   for (const r of summaryOnlyRows) {
     const params = new URLSearchParams();
+    if (hasCityCol) params.append("city", `eq.${resolvedCity}`);
     params.append("work_date", `eq.${r.work_date}`);
     params.append("rider_key", `eq.${r.rider_key}`);
     params.append("tournee_key", `eq.${r.tournee_key}`);
@@ -485,11 +687,7 @@ export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMa
       }),
     });
     if (!Array.isArray(patched) || patched.length === 0) {
-      await supabaseRequest(cfg, `${SUPABASE_TABLE}?on_conflict=work_date,rider_key,tournee_key`, {
-        method: "POST",
-        headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-        body: JSON.stringify([r]),
-      });
+      await upsertBatchWithCityFallback([r]);
     }
   }
 
@@ -499,34 +697,39 @@ export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMa
     parcelCount,
     skippedAlreadySaved,
     workDate: isoDate,
+    city: resolvedCity,
   };
 }
 
-export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireAutoSync = true, forceOverwrite = false } = {}) {
+export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireAutoSync = true, forceOverwrite = false, city = "" } = {}) {
   const cfg = await getSupabaseConfig();
   if (!cfg.url || !cfg.key) return { ok: false, skipped: true, reason: "unconfigured" };
   if (requireAutoSync && !cfg.autoSync) return { ok: false, skipped: true, reason: "autosync_disabled" };
 
+  const hasCityCol = await hasMarjaneCityColumn(cfg);
+  const fallbackCity = normalizeCity(city || cfg.city || DEFAULT_CITY);
   const fallbackIso = parseIsoOrNull(workDate);
   let updatedCount = 0;
   let parcelCount = 0;
   let skippedAlreadySaved = 0;
   const nowIso = new Date().toISOString();
 
-  // Group lookups by workDate to avoid redundant queries
+  // Group lookups by (city, workDate) to avoid redundant queries
   const existingByDateCache = new Map();
-  const getDbRowsForDate = async (dIso) => {
-    if (existingByDateCache.has(dIso)) return existingByDateCache.get(dIso);
+  const getDbRowsForDate = async (dIso, cVal) => {
+    const cacheKey = `${cVal}::${dIso}`;
+    if (existingByDateCache.has(cacheKey)) return existingByDateCache.get(cacheKey);
     try {
       const q = new URLSearchParams();
-      q.set("select", "work_date,rider_key,tournee_key,tournee_id,total_colis,livree,non_livree,non_delivered_parcels");
+      q.set("select", `${hasCityCol ? "city," : ""}work_date,rider_key,tournee_key,tournee_id,total_colis,livree,non_livree,non_delivered_parcels`);
+      if (hasCityCol) q.append("city", `eq.${cVal}`);
       q.append("work_date", `eq.${dIso}`);
       const res = await supabaseRequest(cfg, `${SUPABASE_TABLE}?${q.toString()}`, { method: "GET" });
       const arr = Array.isArray(res) ? res : [];
-      existingByDateCache.set(dIso, arr);
+      existingByDateCache.set(cacheKey, arr);
       return arr;
     } catch (_) {
-      existingByDateCache.set(dIso, []);
+      existingByDateCache.set(cacheKey, []);
       return [];
     }
   };
@@ -539,8 +742,10 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
     let tKey = normalizeTourneeKey(entry.tourneeId);
     if (!rIso || !rKey) continue;
 
-    // Check existing DB row for (rIso, rKey) or (rIso, tKey) to resolve placeholders & prevent duplicates
-    const dbRows = !forceOverwrite || isPlaceholderRiderName(riderName) ? await getDbRowsForDate(rIso) : [];
+    const entryCity = normalizeCity(entry.city || detectCityFromParcels(entry.parcels, fallbackCity));
+
+    // Check existing DB row for (entryCity, rIso, rKey) or (entryCity, rIso, tKey) to resolve placeholders & prevent duplicates
+    const dbRows = !forceOverwrite || isPlaceholderRiderName(riderName) ? await getDbRowsForDate(rIso, entryCity) : [];
     if (isPlaceholderRiderName(riderName)) {
       const realByTournee =
         tKey !== "NONE"
@@ -555,7 +760,7 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
       }
     }
 
-    const cleanParcels = cleanParcelsArray(entry.parcels || [], rIso, entry.tourneeId);
+    let cleanParcels = cleanParcelsArray(entry.parcels || [], rIso, entry.tourneeId);
 
     const sameRiderRows = dbRows.filter((row) => normalizeRiderKey(row.rider_key || row.rider_name) === rKey);
     const exactMatch =
@@ -570,6 +775,7 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
       const dbParcels = Array.isArray(exactMatch.non_delivered_parcels) ? exactMatch.non_delivered_parcels : [];
       const dbSig = dbParcels.map((p) => `${p.colis}:${p.statut}:${p.raisonAnnulation || ""}`).sort().join("|");
       const incSig = cleanParcels.map((p) => `${p.colis}:${p.statut}:${p.raisonAnnulation || ""}`).sort().join("|");
+      const enrichesInfo = parcelInfoEnrichesExisting(cleanParcels, dbParcels);
       const isStaleLowerDelivered =
         typeof entry.deliveredCount === "number" &&
         entry.deliveredCount < (Number(exactMatch.livree) || 0);
@@ -578,9 +784,12 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
         dbParcels.length > 0 &&
         (!hadExplicitTournee || isStaleLowerDelivered);
 
-      if (!forceOverwrite && dbParcels.length > 0 && (dbSig === incSig || emptyBlock)) {
+      if (!forceOverwrite && dbParcels.length > 0 && ((dbSig === incSig && !enrichesInfo) || emptyBlock)) {
         skippedAlreadySaved++;
         continue;
+      }
+      if (dbParcels.length > 0 && cleanParcels.length > 0) {
+        cleanParcels = mergeParcelListsPreservingDetails(dbParcels, cleanParcels);
       }
     } else if (!forceOverwrite && sameRiderRows.length > 0 && tKey !== "NONE") {
       const noneRow = sameRiderRows.find((row) => normalizeTourneeKey(row.tournee_key || row.tournee_id) === "NONE");
@@ -602,6 +811,7 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
     });
 
     const params = new URLSearchParams();
+    if (hasCityCol) params.append("city", `eq.${entryCity}`);
     params.append("work_date", `eq.${rIso}`);
     params.append("rider_key", `eq.${rKey}`);
     params.append("tournee_key", `eq.${tKey}`);
@@ -627,29 +837,42 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
       const nonLivree = cleanParcels.length;
       const rate = totalCount > 0 ? Number(((deliveredCount / totalCount) * 100).toFixed(2)) : 0;
 
-      await supabaseRequest(cfg, `${SUPABASE_TABLE}?on_conflict=work_date,rider_key,tournee_key`, {
-        method: "POST",
-        headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
-        body: JSON.stringify([
-          {
-            work_date: rIso,
-            rider_name: riderName,
-            rider_key: rKey,
-            tournee_id: tKey === "NONE" ? null : tKey,
-            tournee_key: tKey,
-            total_colis: totalCount,
-            livree: deliveredCount,
-            non_livree: nonLivree,
-            ajourne: a,
-            annule: c,
-            retour_recupere: 0,
-            retour_non_recupere: 0,
-            delivery_rate: rate,
-            non_delivered_parcels: cleanParcels,
-            updated_at: nowIso,
-          },
-        ]),
-      });
+      const conflictCols = hasCityCol ? "city,work_date,rider_key,tournee_key" : "work_date,rider_key,tournee_key";
+      const insertRow = {
+        ...(hasCityCol ? { city: entryCity } : {}),
+        work_date: rIso,
+        rider_name: riderName,
+        rider_key: rKey,
+        tournee_id: tKey === "NONE" ? null : tKey,
+        tournee_key: tKey,
+        total_colis: totalCount,
+        livree: deliveredCount,
+        non_livree: nonLivree,
+        ajourne: a,
+        annule: c,
+        retour_recupere: 0,
+        retour_non_recupere: 0,
+        delivery_rate: rate,
+        non_delivered_parcels: cleanParcels,
+        updated_at: nowIso,
+      };
+      try {
+        await supabaseRequest(cfg, `${SUPABASE_TABLE}?on_conflict=${conflictCols}`, {
+          method: "POST",
+          headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+          body: JSON.stringify([insertRow]),
+        });
+      } catch (err) {
+        if (hasCityCol && String(err?.message || err).includes("on_conflict")) {
+          await supabaseRequest(cfg, `${SUPABASE_TABLE}?on_conflict=work_date,rider_key,tournee_key`, {
+            method: "POST",
+            headers: { Prefer: "resolution=merge-duplicates,return=minimal" },
+            body: JSON.stringify([insertRow]),
+          });
+        } else {
+          throw err;
+        }
+      }
     }
 
     updatedCount++;
@@ -659,17 +882,23 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
   return { ok: true, count: updatedCount, parcelCount, skippedAlreadySaved };
 }
 
-export async function searchMarjaneInSupabase({ dateFrom = "", dateTo = "", riderQuery = "", tourneeQuery = "", parcelQuery = "", limit = 500 } = {}) {
+export async function searchMarjaneInSupabase({ city = "", dateFrom = "", dateTo = "", riderQuery = "", tourneeQuery = "", parcelQuery = "", limit = 500 } = {}) {
   const cfg = await getSupabaseConfig();
   if (!cfg.url || !cfg.key) {
     throw new Error("Configurez d'abord Supabase (URL + clé API).");
   }
 
+  const hasCityCol = await hasMarjaneCityColumn(cfg);
+  const targetCity = normalizeCity(city || cfg.city || DEFAULT_CITY, { allowAll: true, fallback: cfg.city || DEFAULT_CITY });
+
   const params = new URLSearchParams();
   params.set(
     "select",
-    "work_date,rider_name,rider_key,tournee_id,tournee_key,total_colis,livree,non_livree,ajourne,annule,retour_recupere,retour_non_recupere,delivery_rate,non_delivered_parcels,updated_at"
+    `${hasCityCol ? "city," : ""}work_date,rider_name,rider_key,tournee_id,tournee_key,total_colis,livree,non_livree,ajourne,annule,retour_recupere,retour_non_recupere,delivery_rate,non_delivered_parcels,updated_at`
   );
+  if (hasCityCol && targetCity !== "ALL") {
+    params.append("city", `eq.${targetCity}`);
+  }
   const fromIso = parseIsoOrNull(dateFrom);
   const toIso = parseIsoOrNull(dateTo);
   if (fromIso) params.append("work_date", `gte.${fromIso}`);
@@ -701,10 +930,20 @@ export async function searchMarjaneInSupabase({ dateFrom = "", dateTo = "", ride
     offset += list.length;
   }
 
-  // Deduplicate exact (work_date, rider_key, tournee_key) AND collapse same-day 'NONE' rows when a real tournee exists
+  // Client-side city guard for un-migrated tables or mis-tagged rows when GOF/GMH parcels explicitly indicate another city
+  if (targetCity !== "ALL") {
+    rows = rows.filter((r) => {
+      if (hasCityCol && r.city) return normalizeCity(r.city) === targetCity;
+      const detected = detectCityFromParcels(r.non_delivered_parcels, targetCity);
+      return detected === targetCity;
+    });
+  }
+
+  // Deduplicate exact (city, work_date, rider_key, tournee_key) AND collapse same-day 'NONE' rows when a real tournee exists
+  const rowCityKey = (r) => normalizeCity(r.city || detectCityFromParcels(r.non_delivered_parcels, targetCity === "ALL" ? DEFAULT_CITY : targetCity));
   const seenKeyMap = new Map();
   for (const r of rows) {
-    const dk = `${parseIsoOrNull(r.work_date) || r.work_date}::${normalizeRiderKey(r.rider_key || r.rider_name)}::${normalizeTourneeKey(r.tournee_key || r.tournee_id)}`;
+    const dk = `${rowCityKey(r)}::${parseIsoOrNull(r.work_date) || r.work_date}::${normalizeRiderKey(r.rider_key || r.rider_name)}::${normalizeTourneeKey(r.tournee_key || r.tournee_id)}`;
     const prev = seenKeyMap.get(dk);
     if (!prev || String(r.updated_at || "") >= String(prev.updated_at || "")) {
       seenKeyMap.set(dk, r);
@@ -712,7 +951,7 @@ export async function searchMarjaneInSupabase({ dateFrom = "", dateTo = "", ride
   }
   const byDayRider = new Map();
   for (const r of seenKeyMap.values()) {
-    const dayRk = `${parseIsoOrNull(r.work_date) || r.work_date}::${normalizeRiderKey(r.rider_key || r.rider_name)}`;
+    const dayRk = `${rowCityKey(r)}::${parseIsoOrNull(r.work_date) || r.work_date}::${normalizeRiderKey(r.rider_key || r.rider_name)}`;
     if (!byDayRider.has(dayRk)) byDayRider.set(dayRk, []);
     byDayRider.get(dayRk).push(r);
   }
@@ -729,7 +968,7 @@ export async function searchMarjaneInSupabase({ dateFrom = "", dateTo = "", ride
       afterRiderPass.push(list[0]);
     }
   }
-  // Also collapse same (work_date, tournee_key !== 'NONE') where a real rider name exists alongside a placeholder like "N° Tournee : ..."
+  // Also collapse same (city, work_date, tournee_key !== 'NONE') where a real rider name exists alongside a placeholder like "N° Tournee : ..."
   const byDayTournee = new Map();
   const dedupedRows = [];
   for (const r of afterRiderPass) {
@@ -738,7 +977,7 @@ export async function searchMarjaneInSupabase({ dateFrom = "", dateTo = "", ride
       dedupedRows.push(r);
       continue;
     }
-    const dtKey = `${parseIsoOrNull(r.work_date) || r.work_date}::${tKey}`;
+    const dtKey = `${rowCityKey(r)}::${parseIsoOrNull(r.work_date) || r.work_date}::${tKey}`;
     if (!byDayTournee.has(dtKey)) byDayTournee.set(dtKey, []);
     byDayTournee.get(dtKey).push(r);
   }
@@ -872,18 +1111,20 @@ export function mapMarjaneRowsToNonDeliveredMap(rows) {
   return out;
 }
 
-export async function fetchDayArchiveFromSupabase(dateIso) {
+export async function fetchDayArchiveFromSupabase(dateIso, { city = "" } = {}) {
   const targetIso = parseIsoOrNull(dateIso);
   if (!targetIso) return { found: false };
   const cfg = await getSupabaseConfig();
   if (!cfg.url || !cfg.key) return { found: false, skipped: true };
 
-  const rows = await searchMarjaneInSupabase({ dateFrom: targetIso, dateTo: targetIso, limit: 200 });
+  const targetCity = normalizeCity(city || cfg.city || DEFAULT_CITY);
+  const rows = await searchMarjaneInSupabase({ city: targetCity, dateFrom: targetIso, dateTo: targetIso, limit: 200 });
   if (rows.length === 0) return { found: false };
 
   return {
     found: true,
     dateIso: targetIso,
+    city: targetCity,
     rows,
     deliveryBoys: mapMarjaneRowsToDeliveryBoys(rows),
     nonDeliveredMap: mapMarjaneRowsToNonDeliveredMap(rows),
@@ -896,6 +1137,10 @@ export async function deduplicateMarjaneInSupabase() {
     return { ok: false, skipped: true, reason: "unconfigured", message: "Configurez Supabase d'abord." };
   }
 
+  const hasCityCol = await hasMarjaneCityColumn(cfg);
+  const rowCity = (r) =>
+    normalizeCity(r.city || detectCityFromParcels(r.non_delivered_parcels, cfg.city || DEFAULT_CITY));
+
   const rows = [];
   let offset = 0;
   const pageSize = 1000;
@@ -903,7 +1148,7 @@ export async function deduplicateMarjaneInSupabase() {
     const p = new URLSearchParams();
     p.set(
       "select",
-      "id,work_date,rider_name,rider_key,tournee_id,tournee_key,total_colis,livree,non_livree,ajourne,annule,retour_recupere,retour_non_recupere,delivery_rate,non_delivered_parcels,updated_at"
+      `id,${hasCityCol ? "city," : ""}work_date,rider_name,rider_key,tournee_id,tournee_key,total_colis,livree,non_livree,ajourne,annule,retour_recupere,retour_non_recupere,delivery_rate,non_delivered_parcels,updated_at`
     );
     p.set("order", "work_date.asc,updated_at.desc");
     p.set("limit", String(pageSize));
@@ -948,7 +1193,17 @@ export async function deduplicateMarjaneInSupabase() {
       const cleaned = cleanParcelsArray(list || [], targetIso, targetTid);
       for (const cp of cleaned) {
         if (!cp?.colis) continue;
-        parcelsByCode.set(cp.colis.toUpperCase(), { ...parcelsByCode.get(cp.colis.toUpperCase()), ...cp });
+        const k = cp.colis.toUpperCase();
+        const prev = parcelsByCode.get(k) || {};
+        parcelsByCode.set(k, {
+          ...prev,
+          ...cp,
+          client: cp.client || prev.client || "",
+          telephone: cp.telephone || prev.telephone || "",
+          prix: cp.prix || prev.prix || "",
+          adresse: cp.adresse || prev.adresse || "",
+          raisonAnnulation: cp.raisonAnnulation || prev.raisonAnnulation || "",
+        });
       }
     };
 
@@ -1008,10 +1263,9 @@ export async function deduplicateMarjaneInSupabase() {
   const rowIdentity = (r) =>
     r.id !== undefined && r.id !== null
       ? `id:${r.id}`
-      : `${parseIsoOrNull(r.work_date)}::${normalizeRiderKey(r.rider_key || r.rider_name)}::${normalizeTourneeKey(r.tournee_key || r.tournee_id)}`;
+      : `${rowCity(r)}::${parseIsoOrNull(r.work_date)}::${normalizeRiderKey(r.rider_key || r.rider_name)}::${normalizeTourneeKey(r.tournee_key || r.tournee_id)}`;
 
-  // Pass 0: Collapse same-day identical tournee_key rows across different rider_keys
-  // (e.g. "N° Tournee : 220071629" + "HOUROUROU HICHAM" sharing tournee #68990 on the same work_date)
+  // Pass 0: Collapse same-day identical tournee_key rows across different rider_keys within the same city
   const byDayTournee = new Map();
   const rowsAfterPass0 = [];
   for (const r of rows) {
@@ -1021,7 +1275,7 @@ export async function deduplicateMarjaneInSupabase() {
       rowsAfterPass0.push(r);
       continue;
     }
-    const gKey = `${wIso}::${tKey}`;
+    const gKey = `${rowCity(r)}::${wIso}::${tKey}`;
     if (!byDayTournee.has(gKey)) byDayTournee.set(gKey, []);
     byDayTournee.get(gKey).push(r);
   }
@@ -1052,14 +1306,14 @@ export async function deduplicateMarjaneInSupabase() {
     mergedGroups++;
   }
 
-  // Pass 1: Collapse same-day rider duplicates (e.g. 'NONE' vs real tournee_id, or multiple teammate inserts)
+  // Pass 1: Collapse same-day rider duplicates within the same city (e.g. 'NONE' vs real tournee_id, or multiple teammate inserts)
   const byDayRider = new Map();
   for (const r of rowsAfterPass0) {
     if (deletedKeys.has(rowIdentity(r))) continue;
     const wIso = parseIsoOrNull(r.work_date) || r.work_date;
     const rk = normalizeRiderKey(r.rider_key || r.rider_name);
     if (!wIso || !rk) continue;
-    const gKey = `${wIso}::${rk}`;
+    const gKey = `${rowCity(r)}::${wIso}::${rk}`;
     if (!byDayRider.has(gKey)) byDayRider.set(gKey, []);
     byDayRider.get(gKey).push(r);
   }
@@ -1093,14 +1347,14 @@ export async function deduplicateMarjaneInSupabase() {
     mergedGroups++;
   }
 
-  // Pass 2: Collapse cross-day identical tournee_id leaks (same rider_key + same non-NONE tournee_key on 2+ dates with identical counts or matching parcel date)
+  // Pass 2: Collapse cross-day identical tournee_id leaks within the same city
   const byRiderTournee = new Map();
   for (const r of survivors) {
     if (deletedKeys.has(rowIdentity(r))) continue;
     const rk = normalizeRiderKey(r.rider_key || r.rider_name);
     const tk = normalizeTourneeKey(r.tournee_key || r.tournee_id);
     if (!rk || !tk || tk === "NONE") continue;
-    const k = `${rk}::${tk}`;
+    const k = `${rowCity(r)}::${rk}::${tk}`;
     if (!byRiderTournee.has(k)) byRiderTournee.set(k, []);
     byRiderTournee.get(k).push(r);
   }
@@ -1156,9 +1410,48 @@ export async function deduplicateMarjaneInSupabase() {
     mergedGroups++;
   }
 
+  // Build cross-row known parcel info index (client, phone, price, clean address) so duplicate codes
+  // AND same-order root siblings (client/phone/address only, never price) propagate everywhere
+  const getOrderRootKey = (colis) => {
+    const m = String(colis || "").trim().toUpperCase().match(/^((?:GOF|GMH|GMK|GFS|GTG|GRB)\d{9})/);
+    return m ? m[1] : "";
+  };
+  const globalKnownByCode = new Map();
+  const globalKnownByOrderRoot = new Map();
+  for (const r of rows) {
+    if (deletedKeys.has(rowIdentity(r))) continue;
+    const rawParcels = Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels : [];
+    for (const p of rawParcels) {
+      if (!p || !p.colis) continue;
+      const base = String(p.colis).trim().toUpperCase().replace(/A$/, "");
+      if (!base) continue;
+      const cl = String(p.client || "").trim();
+      const ph = cleanPhoneNumber(p.telephone);
+      const pr = String(p.prix || "").trim();
+      const ad = cleanAddressValue(p.adresse);
+      if (!cl && !ph && !pr && !ad) continue;
+      const prev = globalKnownByCode.get(base) || {};
+      globalKnownByCode.set(base, {
+        client: prev.client || cl,
+        telephone: prev.telephone || ph,
+        prix: prev.prix || pr,
+        adresse: prev.adresse || ad,
+      });
+      const rootKey = getOrderRootKey(p.colis);
+      if (rootKey && (cl || ph || ad)) {
+        const prevRoot = globalKnownByOrderRoot.get(rootKey) || {};
+        globalKnownByOrderRoot.set(rootKey, {
+          client: prevRoot.client || cl,
+          telephone: prevRoot.telephone || ph,
+          adresse: prevRoot.adresse || ad,
+        });
+      }
+    }
+  }
+
   // Pass 3: Delete any remaining orphan placeholder rows ("N° Tournee : ...") that had no real rider match,
-  // and repair any surviving row where livree + non_livree > total_colis
-  // (e.g. stale livree=9 alongside 11 extracted non-delivered parcels on total_colis=18 -> livree=7, 38.89%)
+  // repair livree + non_livree > total_colis, retag city, clean corrupted phone/address values,
+  // and propagate known client/phone/price across duplicate parcel codes in marjane
   let repairedRows = 0;
   for (const r of rows) {
     if (deletedKeys.has(rowIdentity(r))) continue;
@@ -1174,18 +1467,56 @@ export async function deduplicateMarjaneInSupabase() {
     const tC = Number(r.total_colis) || 0;
     const rawNonLiv = Number(r.non_livree) || 0;
     const lC = Number(r.livree) || 0;
-    if (tC > 0 && rawNonLiv > 0 && lC + rawNonLiv > tC) {
-      const fixedLivree = Math.max(0, tC - rawNonLiv);
-      const fixedRate = Number(((fixedLivree / tC) * 100).toFixed(2));
+    const detectedParcelCity = detectCityFromParcels(r.non_delivered_parcels, "");
+    const needsCityFix = hasCityCol && detectedParcelCity && normalizeCity(r.city, { fallback: "" }) !== detectedParcelCity;
+    const needsCountFix = tC > 0 && rawNonLiv > 0 && lC + rawNonLiv > tC;
+    const rawParcels = Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels : [];
+    let parcelsChanged = false;
+    const fixedParcels = rawParcels.map((p) => {
+      if (!p || !p.colis) return p;
+      const base = String(p.colis).trim().toUpperCase().replace(/A$/, "");
+      const known = globalKnownByCode.get(base) || {};
+      const rootKnown = globalKnownByOrderRoot.get(getOrderRootKey(p.colis)) || {};
+      const nextTel = cleanPhoneNumber(p.telephone) || known.telephone || rootKnown.telephone || "";
+      const nextAddr = cleanAddressValue(p.adresse) || known.adresse || rootKnown.adresse || "";
+      const nextClient = String(p.client || "").trim() || known.client || rootKnown.client || "";
+      const nextPrix = String(p.prix || "").trim() || known.prix || "";
+      if (
+        nextTel !== String(p.telephone || "") ||
+        nextAddr !== String(p.adresse || "") ||
+        nextClient !== String(p.client || "") ||
+        nextPrix !== String(p.prix || "")
+      ) {
+        parcelsChanged = true;
+        return {
+          ...p,
+          client: nextClient,
+          telephone: nextTel,
+          prix: nextPrix,
+          adresse: nextAddr,
+        };
+      }
+      return p;
+    });
+
+    if (needsCountFix || needsCityFix || parcelsChanged) {
+      const patchPayload = { updated_at: new Date().toISOString() };
+      if (needsCountFix) {
+        const fixedLivree = Math.max(0, tC - rawNonLiv);
+        patchPayload.livree = fixedLivree;
+        patchPayload.non_livree = rawNonLiv;
+        patchPayload.delivery_rate = Number(((fixedLivree / tC) * 100).toFixed(2));
+      }
+      if (needsCityFix) {
+        patchPayload.city = detectedParcelCity;
+      }
+      if (parcelsChanged) {
+        patchPayload.non_delivered_parcels = fixedParcels;
+      }
       await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(r)}`, {
         method: "PATCH",
         headers: { Prefer: "return=minimal" },
-        body: JSON.stringify({
-          livree: fixedLivree,
-          non_livree: rawNonLiv,
-          delivery_rate: fixedRate,
-          updated_at: new Date().toISOString(),
-        }),
+        body: JSON.stringify(patchPayload),
       });
       repairedRows++;
     }

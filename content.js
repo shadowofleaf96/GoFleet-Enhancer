@@ -595,7 +595,7 @@ if (barcodeInput) {
 
     nodes.forEach((node) => {
       const match = node.textContent.match(
-        /Colis\s*N°\s*((?:GOF|GMK|GFS|GTG|GRB)[0-9A-Z]+|\d{6}[0-9A-Z]{6,})/i
+        /Colis\s*N°\s*((?:GOF|GMH|GMK|GFS|GTG|GRB)[0-9A-Z]+|\d{6}[0-9A-Z]{6,})/i
       );
       if (match) {
         codes.push(match[1]);
@@ -2075,15 +2075,102 @@ function sendDbMessage(payload) {
   });
 }
 
+const GO_HUB_CONFIG = {
+  mohammedia: { key: "mohammedia", prefix: "GMH", label: "Mohammedia (GMH)" },
+  casablanca: { key: "casablanca", prefix: "GOF", label: "Casablanca (GOF)" },
+};
+
+function normalizeGoCity(raw, fallback = "") {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "casablanca" || s === "casa" || s === "gof") return "casablanca";
+  if (s === "mohammedia" || s === "mh" || s === "gmh") return "mohammedia";
+  return fallback;
+}
+
+function detectCityFromParcelsList(parcelsOrMap, fallback = "") {
+  const list = [];
+  if (Array.isArray(parcelsOrMap)) {
+    list.push(...parcelsOrMap);
+  } else if (parcelsOrMap && typeof parcelsOrMap === "object") {
+    Object.values(parcelsOrMap).forEach((entry) => {
+      if (entry && Array.isArray(entry.parcels)) list.push(...entry.parcels);
+    });
+  }
+  let gofCount = 0;
+  let gmhCount = 0;
+  for (const p of list) {
+    const code = String(p?.colis || p || "").trim().toUpperCase();
+    if (!code) continue;
+    if (code.startsWith("GOF")) gofCount++;
+    else if (code.startsWith("GMH")) gmhCount++;
+  }
+  if (gofCount > 0 && gmhCount === 0) return "casablanca";
+  if (gmhCount > 0 && gofCount === 0) return "mohammedia";
+  if (gofCount > gmhCount) return "casablanca";
+  if (gmhCount > gofCount) return "mohammedia";
+  return fallback;
+}
+
+function detectCityFromPageDom(root = document) {
+  if (!root || typeof root.querySelectorAll !== "function") return "";
+  try {
+    // 1. Check explicit parcel prefixes present on the page (most reliable signal)
+    const bodyText = String(root.body?.innerText || root.body?.textContent || "");
+    const gmhMatches = bodyText.match(/\bGMH[0-9A-Z]{5,}\b/gi);
+    const gofMatches = bodyText.match(/\bGOF[0-9A-Z]{5,}\b/gi);
+    const gmhN = gmhMatches ? gmhMatches.length : 0;
+    const gofN = gofMatches ? gofMatches.length : 0;
+    if (gofN > 0 && gmhN === 0) return "casablanca";
+    if (gmhN > 0 && gofN === 0) return "mohammedia";
+
+    // 2. Check hub/agency header labels (avoid matching full body text where "Hors Casa" might appear)
+    const headerNodes = root.querySelectorAll(
+      ".subheader, .page-title, .card-header, .tournee-dist-city, .breadcrumb, .topbar, header, nav, .dropdown-menu, h1, h2, h3"
+    );
+    let hubTxt = "";
+    for (const el of headerNodes) {
+      hubTxt += " " + (el.textContent || "");
+    }
+    const cleanHub = hubTxt.replace(/\s+/g, " ").toLowerCase();
+    const hasMh = /\bmohammedia\b|\bgrand\s+mohammedia\b|\bstation\s+gmh\b|\bagence\s+gmh\b/i.test(cleanHub);
+    const hasCasa = /\bcasablanca\b|\bhub\s+casa\b|\bagence\s+casa\b|\bstation\s+gof\b|\bagence\s+gof\b/i.test(cleanHub) && !/\bhors[\s-]*casa\b/i.test(cleanHub);
+    if (hasCasa && !hasMh) return "casablanca";
+    if (hasMh && !hasCasa) return "mohammedia";
+    if (gofN > gmhN && gofN > 0) return "casablanca";
+    if (gmhN > gofN && gmhN > 0) return "mohammedia";
+  } catch (_) {}
+  return "";
+}
+
+let lastPersistedAutoCity = "";
+function persistDetectedCityIfUnambiguous(city) {
+  const norm = normalizeGoCity(city);
+  if (!norm || norm === lastPersistedAutoCity) return;
+  lastPersistedAutoCity = norm;
+  try {
+    chrome?.storage?.local?.get({ gofleet_city: "" }, (res) => {
+      if (res?.gofleet_city !== norm) {
+        chrome?.storage?.local?.set({ gofleet_city: norm });
+      }
+    });
+  } catch (_) {}
+}
+
 function syncCaissierDayToDb(dateIso, deliveryBoys, ridersMap = null) {
   if (!dateIso || !Array.isArray(deliveryBoys) || deliveryBoys.length === 0) return;
   const hasNd = ridersMap && typeof ridersMap === "object" && Object.keys(ridersMap).length > 0;
+  const detectedCity =
+    detectCityFromParcelsList(ridersMap, "") ||
+    detectCityFromPageDom(document) ||
+    "";
+  if (detectedCity) persistDetectedCityIfUnambiguous(detectedCity);
   const ndSig = hasNd
     ? Object.entries(ridersMap)
         .filter(([, v]) => v && typeof v === "object" && !v.fromCache)
         .map(([k, v]) => [k, v.tourneeId || "", (v.parcels || []).map((p) => `${p.colis}:${p.statut}`).join(",")])
     : null;
   const sig = JSON.stringify({
+    city: detectedCity || "",
     boys: deliveryBoys.map((b) => [
       b.name,
       b.tourneeId || "",
@@ -2104,6 +2191,7 @@ function syncCaissierDayToDb(dateIso, deliveryBoys, ridersMap = null) {
     dateIso,
     deliveryBoys,
     ...(hasNd ? { ridersMap } : {}),
+    ...(detectedCity ? { city: detectedCity } : {}),
     requireAutoSync: true,
   });
 }
@@ -2112,13 +2200,25 @@ function syncNonDeliveredToDb(dateIso, ridersMap) {
   if (!dateIso || !ridersMap || typeof ridersMap !== "object") return;
   const entries = Object.entries(ridersMap).filter(([, v]) => v && typeof v === "object" && !v.fromCache);
   if (entries.length === 0) return;
-  const sig = JSON.stringify(
-    entries.map(([k, v]) => [k, v.tourneeId || "", (v.parcels || []).map((p) => `${p.colis}:${p.statut}`).join(",")])
-  );
+  const cleanPayload = Object.fromEntries(entries);
+  const detectedCity =
+    detectCityFromParcelsList(cleanPayload, "") ||
+    detectCityFromPageDom(document) ||
+    "";
+  if (detectedCity) persistDetectedCityIfUnambiguous(detectedCity);
+  const sig = JSON.stringify({
+    city: detectedCity || "",
+    rows: entries.map(([k, v]) => [k, v.tourneeId || "", (v.parcels || []).map((p) => `${p.colis}:${p.statut}`).join(",")]),
+  });
   if (dbSyncSignatureMap.get(`nd:${dateIso}`) === sig) return;
   dbSyncSignatureMap.set(`nd:${dateIso}`, sig);
-  const cleanPayload = Object.fromEntries(entries);
-  sendDbMessage({ action: "dbSaveNonDelivered", dateIso, ridersMap: cleanPayload, requireAutoSync: true });
+  sendDbMessage({
+    action: "dbSaveNonDelivered",
+    dateIso,
+    ridersMap: cleanPayload,
+    ...(detectedCity ? { city: detectedCity } : {}),
+    requireAutoSync: true,
+  });
 }
 
 async function triggerBackgroundParcelSync(dateFilter, deliveryBoys) {
@@ -2913,14 +3013,17 @@ function extractNonDeliveredParcelsFromDOM(root = document, fallbackLivreurName 
 
     // 7. Phone
     let phone = "";
-    const phoneEl = card.querySelector("a[href^='tel:'], .js-phone, .phone");
+    const phoneEl = card.querySelector("a[href^='tel:'], .js-phone, .phone, [class*='tel'], [class*='phone']");
     if (phoneEl) {
-      phone = phoneEl.textContent.trim();
-    } else {
-      const cardTxt = card.textContent || "";
+      const telHref = phoneEl.getAttribute?.("href") || "";
+      phone = (phoneEl.textContent || "").trim() || telHref.replace(/^tel:\s*/i, "").trim();
+      phone = cleanPhoneText(phone);
+    }
+    if (!phone) {
+      const cardTxt = (card.textContent || "").replace(/\s+/g, " ");
       const phoneMatch =
-        cardTxt.match(/\b0[5-7]\d{8}\b/) || cardTxt.match(/\+212\d{9}\b/);
-      if (phoneMatch) phone = phoneMatch[0];
+        cardTxt.match(/(?:\+212|00212|0)[\s.-]*[5-7](?:[\s.-]*\d){8}\b/);
+      if (phoneMatch) phone = phoneMatch[0].replace(/[\s.-]+/g, "");
     }
 
     nonDeliveredList.push({
@@ -2950,11 +3053,214 @@ function extractNonDeliveredParcelsFromDOM(root = document, fallbackLivreurName 
   };
 }
 
+function cleanPhoneText(raw) {
+  const s = String(raw || "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&amp;/gi, "&")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s) return "";
+  const m = s.match(/(?:\+212|00212|0)[\s.-]*[5-7](?:[\s.-]*\d){8}/);
+  if (m) return m[0].replace(/[\s.-]+/g, "");
+  return s.replace(/^(?:📞|t[ée]l(?:[ée]phone)?|phone)\s*[:：]?\s*/gi, "").trim();
+}
+
+function extractPhoneFromApiItem(rootItem) {
+  if (!rootItem || typeof rootItem !== "object") return "";
+  const nested = rootItem.Colis && typeof rootItem.Colis === "object" ? rootItem.Colis : {};
+  const candidates = [
+    rootItem.Telephone,
+    rootItem.TelephoneClient,
+    rootItem.Telephone_Client,
+    rootItem.Tel,
+    rootItem.Phone,
+    rootItem.ClientPhone,
+    rootItem.CustomerPhone,
+    rootItem.ReceiverPhone,
+    rootItem.Mobile,
+    rootItem.GSM,
+    rootItem.NumeroTelephone,
+    nested.Telephone,
+    nested.Tel,
+    nested.Phone,
+    nested.Mobile,
+  ];
+  for (const c of candidates) {
+    if (c !== null && c !== undefined && String(c).trim()) {
+      return cleanPhoneText(c);
+    }
+  }
+  return "";
+}
+
+function enrichParcelsWithZoneData(parcels, zoneData) {
+  if (!Array.isArray(parcels) || !zoneData || typeof zoneData !== "object") return parcels || [];
+  return parcels.map((p) => {
+    if (!p || !p.colis) return p;
+    const cleanCode = String(p.colis).trim().toUpperCase();
+    const baseCode = cleanCode.replace(/A$/, "");
+    const info = zoneData[cleanCode] || zoneData[baseCode] || zoneData[`${baseCode}A`] || null;
+    if (!info) return p;
+    return {
+      ...p,
+      client: p.client || info.client || "",
+      telephone: cleanPhoneText(p.telephone) || cleanPhoneText(info.phone) || "",
+      prix: p.prix || info.price || "",
+      adresse: p.adresse || info.address || "",
+    };
+  });
+}
+
+async function enrichParcelsWithHistoryApi(parcels, { maxCount = 40, concurrency = 4 } = {}) {
+  if (!Array.isArray(parcels) || parcels.length === 0) return parcels || [];
+  if (typeof window === "undefined" || !/tms\.marjanemall\.ma/i.test(window.location?.hostname || "")) {
+    return parcels;
+  }
+  const missingIdx = [];
+  for (let i = 0; i < parcels.length; i++) {
+    const p = parcels[i];
+    if (p && p.colis && (!p.client || !cleanPhoneText(p.telephone) || !p.prix)) {
+      missingIdx.push(i);
+      if (missingIdx.length >= maxCount) break;
+    }
+  }
+  if (missingIdx.length === 0) return parcels;
+
+  const out = parcels.slice();
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < missingIdx.length) {
+      const idx = missingIdx[cursor++];
+      const p = out[idx];
+      const rawCode = String(p.colis || "").trim().toUpperCase();
+      if (!rawCode) continue;
+      const apiCode = /[A-Z]$/i.test(rawCode) ? rawCode : `${rawCode}A`;
+      try {
+        const resp = await fetch(
+          `https://tms.marjanemall.ma/AffectationLivreur/Affectation/GetColisHistorique?cab=${encodeURIComponent(apiCode)}`,
+          { credentials: "include" }
+        );
+        if (!resp.ok) continue;
+        const json = await resp.json();
+        if (!json || !json.Success || !json.data) continue;
+        let rootItem = null;
+        if (Array.isArray(json.data)) {
+          rootItem =
+            json.data.find(
+              (d) =>
+                (d.ColisNum || "").trim().toUpperCase() === apiCode ||
+                (d.TrackingCode || "").trim().toUpperCase() === apiCode ||
+                (d.ColisNum || "").trim().toUpperCase() === rawCode ||
+                (d.TrackingCode || "").trim().toUpperCase() === rawCode
+            ) || json.data[0];
+        } else if (typeof json.data === "object") {
+          rootItem = json.data;
+        }
+        if (!rootItem) continue;
+        const cName = typeof extractClientName === "function" ? extractClientName(rootItem, null) : "";
+        const pr = typeof extractPrice === "function" ? extractPrice(rootItem, null) : "";
+        const addr = typeof extractAddress === "function" ? extractAddress(rootItem, null) : "";
+        const ph = extractPhoneFromApiItem(rootItem);
+        out[idx] = {
+          ...p,
+          client: p.client || cName || "",
+          telephone: cleanPhoneText(p.telephone) || ph || "",
+          prix: p.prix || pr || "",
+          adresse: p.adresse || addr || "",
+        };
+      } catch (_) {}
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, missingIdx.length) }, () => worker()));
+  return out;
+}
+
+let missingInfoBackfillStarted = false;
+async function backfillMissingParcelInfoInDb() {
+  if (missingInfoBackfillStarted) return;
+  if (typeof window === "undefined" || !/tms\.marjanemall\.ma/i.test(window.location?.hostname || "")) return;
+  if (typeof sendDbMessage !== "function") return;
+  missingInfoBackfillStarted = true;
+  try {
+    const today = new Date();
+    const fromD = new Date(today.getTime() - 14 * 86400000);
+    const fmtIso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const res = await sendDbMessage({
+      action: "dbSearchRiders",
+      filters: { dateFrom: fmtIso(fromD), dateTo: fmtIso(today), limit: 300 },
+    });
+    if (!res?.ok || !Array.isArray(res.rows) || res.rows.length === 0) return;
+
+    let zoneData = null;
+    if (typeof getZoneColisData === "function") {
+      try {
+        const zId = typeof getActiveZoneId === "function" ? getActiveZoneId() : 4;
+        zoneData = await getZoneColisData(zId);
+      } catch (_) {}
+    }
+
+    let remainingBudget = 60;
+    for (const row of res.rows) {
+      if (remainingBudget <= 0) break;
+      const list = Array.isArray(row.non_delivered_parcels) ? row.non_delivered_parcels : [];
+      if (list.length === 0) continue;
+      const hasMissing = list.some((p) => p && p.colis && (!p.client || !cleanPhoneText(p.telephone) || !p.prix));
+      if (!hasMissing) continue;
+
+      let updated = zoneData ? enrichParcelsWithZoneData(list, zoneData) : list.slice();
+      updated = await enrichParcelsWithHistoryApi(updated, { maxCount: Math.min(remainingBudget, 20), concurrency: 4 });
+      remainingBudget -= Math.min(remainingBudget, list.filter((p) => p && (!p.client || !p.telephone || !p.prix)).length);
+
+      const gainedInfo = updated.some((p, i) => {
+        const o = list[i] || {};
+        return (p.client && !o.client) || (p.telephone && cleanPhoneText(p.telephone) !== cleanPhoneText(o.telephone)) || (p.prix && !o.prix);
+      });
+      if (!gainedInfo) continue;
+
+      await sendDbMessage({
+        action: "dbSaveNonDelivered",
+        dateIso: row.work_date,
+        city: row.city || "",
+        ridersMap: {
+          [row.rider_name]: {
+            livreur: row.rider_name,
+            tourneeId: row.tournee_id || "N/A",
+            dateIso: row.work_date,
+            deliveredCount: Number(row.livree) || 0,
+            totalCount: Number(row.total_colis) || 0,
+            parcels: updated,
+            fromCache: false,
+          },
+        },
+        requireAutoSync: true,
+      });
+    }
+  } catch (_) {}
+}
+
 function saveNonDeliveredParcelsToStorage(data) {
   return new Promise((resolve) => {
     if (!data || !data.livreur) return resolve({ saved: false });
 
-    chrome.storage.local.get(
+    const prepareAndSave = async () => {
+      let incomingParcels = Array.isArray(data.parcels) ? data.parcels : [];
+      const needsEnrich = incomingParcels.some(
+        (p) => p && p.colis && (!p.client || !cleanPhoneText(p.telephone) || !p.prix)
+      );
+      if (needsEnrich && typeof getZoneColisData === "function") {
+        try {
+          const zId = typeof getActiveZoneId === "function" ? getActiveZoneId() : 4;
+          const zoneData = await getZoneColisData(zId);
+          incomingParcels = enrichParcelsWithZoneData(incomingParcels, zoneData);
+        } catch (_) {}
+      }
+      if (incomingParcels.some((p) => p && p.colis && (!p.client || !cleanPhoneText(p.telephone) || !p.prix))) {
+        incomingParcels = await enrichParcelsWithHistoryApi(incomingParcels, { maxCount: 30, concurrency: 4 });
+      }
+
+      chrome.storage.local.get(
       { gofleet_non_delivered_by_rider: {}, gofleet_non_delivered_history: {}, caissier_history: {} },
       (res) => {
         const currentMap = res.gofleet_non_delivered_by_rider || {};
@@ -3013,7 +3319,7 @@ function saveNonDeliveredParcelsToStorage(data) {
             (!exIso || exIso === resolvedDateIso) &&
             (!tidStr || !exTid || tidStr === exTid);
 
-          const rawIncoming = (data.parcels || [])
+          const rawIncoming = incomingParcels
             .filter((p) => {
               if (!p || !p.colis) return false;
               const pIso = parseIsoDateOrNull(p.dateIso || p.date);
@@ -3042,7 +3348,16 @@ function saveNonDeliveredParcelsToStorage(data) {
 
           rawIncoming.forEach((p) => {
             const key = p.colis.toUpperCase();
-            parcelsMap.set(key, { ...parcelsMap.get(key), ...p });
+            const prev = parcelsMap.get(key) || {};
+            parcelsMap.set(key, {
+              ...prev,
+              ...p,
+              client: p.client || prev.client || "",
+              telephone: p.telephone || prev.telephone || "",
+              prix: p.prix || prev.prix || "",
+              adresse: p.adresse || prev.adresse || "",
+              raisonAnnulation: p.raisonAnnulation || prev.raisonAnnulation || "",
+            });
           });
 
           const mergedParcels = Array.from(parcelsMap.values());
@@ -3089,7 +3404,9 @@ function saveNonDeliveredParcelsToStorage(data) {
           }
         );
       }
-    );
+      );
+    };
+    prepareAndSave().catch(() => resolve({ saved: false }));
   });
 }
 
@@ -3255,6 +3572,17 @@ async function fetchAllRidersNonDeliveredParcels(onProgress, explicitDateStr = n
   const results = {};
   let usedCacheCount = 0;
 
+  // Fetch ZoneColisList once to enrich non-delivered parcels with client name, phone, price, address
+  let zoneData = null;
+  if (typeof getZoneColisData === "function") {
+    try {
+      const zId = typeof getActiveZoneId === "function" ? getActiveZoneId() : 4;
+      zoneData = await getZoneColisData(zId);
+    } catch (_) {
+      zoneData = null;
+    }
+  }
+
   for (let i = 0; i < riders.length; i++) {
     const r = riders[i];
     if (typeof onProgress === "function") {
@@ -3295,6 +3623,12 @@ async function fetchAllRidersNonDeliveredParcels(onProgress, explicitDateStr = n
               extracted.deliveredCount >= cachedPrecheck.totalCount);
 
           if (hasLiveContent) {
+            if (Array.isArray(extracted.parcels) && extracted.parcels.length > 0) {
+              if (zoneData) {
+                extracted.parcels = enrichParcelsWithZoneData(extracted.parcels, zoneData);
+              }
+              extracted.parcels = await enrichParcelsWithHistoryApi(extracted.parcels, { maxCount: 25, concurrency: 4 });
+            }
             const resolvedName =
               extracted.livreur && extracted.livreur !== "Livreur_Inconnu" ? extracted.livreur : r.name;
             const resolvedDelivered =
@@ -4391,10 +4725,11 @@ if (isTraitementLivreurPage()) {
   setTimeout(runEncaisseAutoCache, 4500);
 }
 
-// Auto-mount button on Caissier page
+// Auto-mount button on Caissier page & trigger one-time background backfill for missing parcel details
 if (isCaissierPage()) {
   setTimeout(mountCaissierExportButton, 800);
   setTimeout(mountCaissierExportButton, 2000);
+  setTimeout(backfillMissingParcelInfoInDb, 5500);
 }
 // --- End TraitementLivreurExcute Non-Delivered Parcels Export Module ---
 // =========================================================================
@@ -4667,14 +5002,18 @@ function extractClientName(rootItem, card) {
       }
     }
 
-    const elements = card.querySelectorAll("p, span, div, label, td, b, strong");
+    const isLabelOnlyVal = (v) =>
+      /^(?:prix|montant|crbt|client|t[ée]l(?:[ée]phone)?|phone|adresse|livreur|statut|motif|raison)\s*[:：]/i.test(String(v || "").trim());
+    const elements = card.querySelectorAll(".card-body div, div.mb-1, div, p, span, label, td, th, dt, dd, b, strong");
     for (const el of elements) {
-      if (el.children.length === 0) {
-        const text = el.textContent.trim();
-        const match = text.match(/(?:client|destinataire|dest|nom)\s*[:：]\s*([A-Za-zÀ-ÿ\s'-]{2,})/i);
-        if (match && match[1]) {
-          return match[1].trim();
-        }
+      const text = (el.textContent || "").replace(/\s+/g, " ").trim();
+      const match = text.match(/^(?:client|destinataire|dest|nom)\s*[:：]\s*([^\r\n]{2,})/i);
+      if (match && match[1]) {
+        const cleaned = match[1].replace(/\s+(?:t[ée]l(?:[ée]phone)?|adresse|prix|montant|statut)\s*[:：].*$/i, "").trim();
+        if (cleaned && !isLabelOnlyVal(cleaned)) return cleaned;
+      } else if (/^(?:client|destinataire)\s*[:：]?$/i.test(text) && el.nextElementSibling) {
+        const sib = (el.nextElementSibling.textContent || "").replace(/\s+/g, " ").trim();
+        if (sib && !isLabelOnlyVal(sib)) return sib;
       }
     }
   }
@@ -4817,21 +5156,22 @@ function extractAddress(rootItem, card) {
   return null;
 }
 
-// In-memory & session cache for ZoneColisList data
-var zoneColisCache = typeof zoneColisCache !== "undefined" ? zoneColisCache : null;
-var zoneColisCacheTime = typeof zoneColisCacheTime !== "undefined" ? zoneColisCacheTime : 0;
-var zoneColisFetchPromise = typeof zoneColisFetchPromise !== "undefined" ? zoneColisFetchPromise : null;
+// In-memory & session cache for ZoneColisList data (keyed by zoneId)
+var zoneColisCacheByZone = typeof zoneColisCacheByZone !== "undefined" ? zoneColisCacheByZone : {};
+var zoneColisFetchPromiseByZone = typeof zoneColisFetchPromiseByZone !== "undefined" ? zoneColisFetchPromiseByZone : {};
 var ZONE_CACHE_TTL = 3 * 60 * 1000; // 3 minutes
 
 async function getZoneColisData(zoneId = 4) {
+  const zKey = String(zoneId || 4);
   const now = Date.now();
-  if (zoneColisCache && now - zoneColisCacheTime < ZONE_CACHE_TTL) {
-    return zoneColisCache;
+  const mem = zoneColisCacheByZone[zKey];
+  if (mem && now - mem.timestamp < ZONE_CACHE_TTL) {
+    return mem.data;
   }
 
   // Check sessionStorage
   try {
-    const stored = sessionStorage.getItem(`gof_zone_colis_${zoneId}`);
+    const stored = sessionStorage.getItem(`gof_zone_colis_${zKey}`);
     if (stored) {
       const parsed = JSON.parse(stored);
       if (
@@ -4840,20 +5180,19 @@ async function getZoneColisData(zoneId = 4) {
         now - parsed.timestamp < ZONE_CACHE_TTL &&
         parsed.data
       ) {
-        zoneColisCache = parsed.data;
-        zoneColisCacheTime = parsed.timestamp;
-        return zoneColisCache;
+        zoneColisCacheByZone[zKey] = { timestamp: parsed.timestamp, data: parsed.data };
+        return parsed.data;
       }
     }
   } catch (e) {
     // ignore sessionStorage errors
   }
 
-  if (zoneColisFetchPromise) {
-    return zoneColisFetchPromise;
+  if (zoneColisFetchPromiseByZone[zKey]) {
+    return zoneColisFetchPromiseByZone[zKey];
   }
 
-  zoneColisFetchPromise = (async () => {
+  zoneColisFetchPromiseByZone[zKey] = (async () => {
     try {
       const targetUrl = `https://tms.marjanemall.ma/Hub/Consultation/ZoneColisList?zoneId=${zoneId}`;
       const response = await fetch(targetUrl, { credentials: "include" });
@@ -4913,7 +5252,7 @@ async function getZoneColisData(zoneId = 4) {
 
           const colisNumber = colisMatch[1].trim();
 
-          const divs = Array.from(card.querySelectorAll(".card-body div, div.mb-1, div"));
+          const divs = Array.from(card.querySelectorAll(".card-body div, div.mb-1, div, p, span, li"));
           let clientName = null;
           let phone = null;
           let address = null;
@@ -4921,13 +5260,16 @@ async function getZoneColisData(zoneId = 4) {
           let livreur = null;
 
           divs.forEach((d) => {
-            const txt = d.textContent.trim();
+            const txt = (d.textContent || "").replace(/\s+/g, " ").trim();
             if (!clientName && /^Client\s*[:：]/i.test(txt)) {
               clientName = txt.replace(/^Client\s*[:：]\s*/i, "").trim() || null;
-            } else if (!phone && /^T[ée]l[ée]phone\s*[:：]/i.test(txt)) {
-              phone = txt.replace(/^T[ée]l[ée]phone\s*[:：]\s*/i, "").trim() || null;
+            } else if (!phone && /^T[ée]l(?:[ée]phone)?\s*[:：]/i.test(txt)) {
+              phone = cleanPhoneText(txt) || null;
             } else if (!address && /^Adresse\s*[:：]/i.test(txt)) {
-              address = txt.replace(/^Adresse\s*[:：]\s*/i, "").trim() || null;
+              const cleanedAddr = txt.replace(/^Adresse\s*[:：][ \t]*/i, "").trim();
+              if (cleanedAddr && !/^(?:prix|montant|crbt|client|t[ée]l|livreur|statut)\s*[:：]/i.test(cleanedAddr)) {
+                address = cleanedAddr;
+              }
             } else if (!price && /^Prix\s*[:：]/i.test(txt)) {
               price = txt.replace(/^Prix\s*[:：]\s*/i, "").trim() || null;
             } else if (!livreur && /^Livreur\s*[:：]/i.test(txt)) {
@@ -4949,11 +5291,11 @@ async function getZoneColisData(zoneId = 4) {
           if (!colisMatch) continue;
 
           const colisNumber = colisMatch[1].trim();
-          const clientMatch = cardHtml.match(/Client\s*[:：]\s*([^<\r\n]+)/i);
-          const telMatch = cardHtml.match(/T[ée]l[ée]phone\s*[:：]\s*([^<\r\n]+)/i);
-          const addrMatch = cardHtml.match(/Adresse\s*[:：]\s*([^<\r\n]+)/i);
-          const prixMatch = cardHtml.match(/Prix\s*[:：]\s*([\d\s.,]+)/i);
-          const livreurMatch = cardHtml.match(/Livreur\s*[:：]\s*([^<\r\n]+)/i);
+          const clientMatch = cardHtml.match(/Client[ \t]*[:：][ \t]*([^<\r\n]+)/i);
+          const telMatch = cardHtml.match(/T[ée]l[ée]phone[ \t]*[:：][ \t]*([^<\r\n]+)/i);
+          const addrMatch = cardHtml.match(/Adresse[ \t]*[:：][ \t]*([^<\r\n]+)/i);
+          const prixMatch = cardHtml.match(/Prix[ \t]*[:：][ \t]*([\d \t.,]+)/i);
+          const livreurMatch = cardHtml.match(/Livreur[ \t]*[:：][ \t]*([^<\r\n]+)/i);
 
           addColisItem(
             colisNumber,
@@ -5025,29 +5367,29 @@ async function getZoneColisData(zoneId = 4) {
         }
       }
 
-      zoneColisCache = colisData;
-      zoneColisCacheTime = Date.now();
+      const ts = Date.now();
+      zoneColisCacheByZone[zKey] = { timestamp: ts, data: colisData };
 
       try {
         sessionStorage.setItem(
-          `gof_zone_colis_${zoneId}`,
-          JSON.stringify({ timestamp: zoneColisCacheTime, data: colisData })
+          `gof_zone_colis_${zKey}`,
+          JSON.stringify({ timestamp: ts, data: colisData })
         );
       } catch (e) {}
 
       console.log(
-        `GoFleet: Successfully indexed ${Object.keys(colisData).length} entries from ZoneColisList`
+        `GoFleet: Successfully indexed ${Object.keys(colisData).length} entries from ZoneColisList (zone ${zKey})`
       );
       return colisData;
     } catch (err) {
       console.error("GoFleet: Error loading ZoneColisList:", err);
       return {};
     } finally {
-      zoneColisFetchPromise = null;
+      delete zoneColisFetchPromiseByZone[zKey];
     }
   })();
 
-  return zoneColisFetchPromise;
+  return zoneColisFetchPromiseByZone[zKey];
 }
 
 function getActiveZoneId() {
@@ -6343,15 +6685,52 @@ if (
 // =========================================================================
 
 // =========================================================================
-// --- Start Affectation / Palette GMH Scan Validation Module ---
+// --- Start Affectation / Palette Multi-Hub Scan Validation Module ---
+// Auto-detects active hub: Mohammedia (GMH) or Casablanca (GOF).
 // On AffectationAir, AffectationTournee, and Palette scan pages:
-// Blocks all parcel scans that do NOT begin with GMH (e.g. GOF, GMK, GFS, etc.).
-// Allows GMH parcels and returns (random letters/numbers) to scan normally.
+// Allows the active hub prefix (GMH or GOF) + returns; blocks other hubs.
 // =========================================================================
 
-(function initGmhScanModule() {
+(function initHubScanModule() {
   if (window.__gofleetGmhValidationLoaded) return;
   window.__gofleetGmhValidationLoaded = true;
+
+  let storedHubCity = "mohammedia";
+  let lastBadgeCity = "";
+
+  function getActiveHub() {
+    const domCity = typeof detectCityFromPageDom === "function" ? detectCityFromPageDom(document) : "";
+    if (domCity && typeof persistDetectedCityIfUnambiguous === "function") {
+      persistDetectedCityIfUnambiguous(domCity);
+    }
+    const cityKey = domCity || storedHubCity || "mohammedia";
+    return (typeof GO_HUB_CONFIG !== "undefined" && GO_HUB_CONFIG[cityKey]) || {
+      key: cityKey === "casablanca" ? "casablanca" : "mohammedia",
+      prefix: cityKey === "casablanca" ? "GOF" : "GMH",
+      label: cityKey === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)",
+    };
+  }
+
+  function refreshStoredHubCity() {
+    try {
+      chrome?.storage?.local?.get({ gofleet_city: "mohammedia" }, (res) => {
+        const next = res?.gofleet_city === "casablanca" ? "casablanca" : "mohammedia";
+        if (next !== storedHubCity) {
+          storedHubCity = next;
+          updateGmhSecurityBadge();
+        }
+      });
+    } catch (_) {}
+  }
+  refreshStoredHubCity();
+
+  try {
+    chrome?.storage?.onChanged?.addListener((changes, area) => {
+      if (area !== "local" || !changes?.gofleet_city) return;
+      storedHubCity = changes.gofleet_city.newValue === "casablanca" ? "casablanca" : "mohammedia";
+      updateGmhSecurityBadge();
+    });
+  } catch (_) {}
 
   // Check if current page is AffectationAir, AffectationTournee, or a Palette scan page
   function isGmhFilterPage() {
@@ -6379,22 +6758,24 @@ if (
     return val.replace(/[\x00-\x1F\x7F]/g, "").trim().toUpperCase();
   }
 
-  // Determine if a code is a non-GMH parcel that should be blocked
+  // Determine if a code belongs to a different hub and should be blocked
   // Rules:
-  // - GMH parcels (starts with GMH) -> ALLOWED (returns false)
-  // - Outbound parcels starting with GOF, GMK, GFS, GTG, GRB or general G[A-Z]{2}\d+ -> BLOCKED (returns true)
+  // - Active hub prefix (GMH for Mohammedia, GOF for Casablanca) -> ALLOWED (returns false)
+  // - Other outbound hub prefixes (GOF, GMH, GMK, GFS, GTG, GRB) or general G[A-Z]{2}\d+ -> BLOCKED (returns true)
   // - Returns with random alphabets/numbers (e.g. numeric barcodes, RC..., RET..., etc.) -> ALLOWED (returns false)
   function isNonGmhParcel(code) {
     if (!code || typeof code !== "string") return false;
     const clean = code.trim().toUpperCase();
+    const hub = getActiveHub();
 
-    // 1. If it begins with GMH, it is an authorized parcel for this hub
-    if (clean.startsWith("GMH")) {
+    // 1. If it begins with active hub prefix (GMH or GOF), it is authorized
+    if (clean.startsWith(hub.prefix)) {
       return false;
     }
 
-    // 2. Known GoFleet other-hub parcel prefixes: Casablanca (GOF), Marrakech (GMK), Fes (GFS), Tanger (GTG), Rabat (GRB)
-    const otherParcelPrefixes = ["GOF", "GMK", "GFS", "GTG", "GRB"];
+    // 2. Known GoFleet hub parcel prefixes excluding the active hub prefix
+    const allHubPrefixes = ["GOF", "GMH", "GMK", "GFS", "GTG", "GRB"];
+    const otherParcelPrefixes = allHubPrefixes.filter((p) => p !== hub.prefix);
     if (otherParcelPrefixes.some((p) => clean.startsWith(p))) {
       return true;
     }
@@ -6536,8 +6917,9 @@ if (
       boxShadow: "0 4px 12px rgba(239, 68, 68, 0.25)"
     });
 
+    const hub = getActiveHub();
     const title = document.createElement("h3");
-    title.textContent = "Colis Non Autorisé (Non GMH)";
+    title.textContent = `Colis Non Autorisé (Non ${hub.prefix})`;
     Object.assign(title.style, {
       color: "#991b1b",
       fontSize: "20px",
@@ -6563,7 +6945,7 @@ if (
     });
 
     const desc = document.createElement("p");
-    desc.innerHTML = `Ce colis ne commence pas par <strong>GMH</strong>. Seuls les colis <strong>GMH</strong> sont autorisés au scan sur cette page.<br/><br/><span style="color:#059669;font-weight:600;font-size:13px;">ℹ️ Note : Les retours restent autorisés au scan normalement.</span>`;
+    desc.innerHTML = `Ce colis ne commence pas par <strong>${hub.prefix}</strong> (${hub.label}). Seuls les colis <strong>${hub.prefix}</strong> sont autorisés au scan sur cette page.<br/><br/><span style="color:#059669;font-weight:600;font-size:13px;">ℹ️ Note : Les retours restent autorisés au scan normalement.</span>`;
     Object.assign(desc.style, {
       color: "#4b5563",
       fontSize: "14px",
@@ -6786,12 +7168,13 @@ if (
 
     let badge = document.getElementById("gofleet-gmh-security-badge");
     let wrapper = document.getElementById("gofleet-gmh-security-badge-wrapper");
+    const hub = getActiveHub();
     const isProperlyMounted =
       badge &&
       document.body.contains(badge) &&
       !input.parentElement.contains(badge);
 
-    if (isProperlyMounted && wrapper && document.body.contains(wrapper)) {
+    if (isProperlyMounted && wrapper && document.body.contains(wrapper) && lastBadgeCity === hub.key) {
       return;
     }
 
@@ -6813,8 +7196,12 @@ if (
         boxShadow: "0 1px 2px rgba(0,0,0,0.05)",
         transition: "all 0.3s ease"
       });
-      badge.innerHTML = `🛡️ <strong>Scan Filtré :</strong> Colis GMH & Retours uniquement`;
     }
+    badge.innerHTML = `🛡️ <strong>Scan Filtré (${hub.label}) :</strong> Colis ${hub.prefix} &amp; Retours uniquement`;
+    badge.style.color = hub.key === "casablanca" ? "#065f46" : "#1e40af";
+    badge.style.backgroundColor = hub.key === "casablanca" ? "#d1fae5" : "#dbeafe";
+    badge.style.borderColor = hub.key === "casablanca" ? "#6ee7b7" : "#bfdbfe";
+    lastBadgeCity = hub.key;
 
     mountGmhBadgeSafely(badge, input);
   }

@@ -748,10 +748,23 @@
         <div class="topbar-actions">
           <button type="button" class="btn btn-indigo" id="analyzeAiTopBtn">🤖 Analyse IA Gemini</button>
           <button type="button" class="btn btn-light" id="refreshBtn">🔄 Actualiser</button>
+          <button type="button" class="btn btn-light" id="enrichParcelsBtn">👤 Infos Colis GoFleet</button>
           <button type="button" class="btn btn-light" id="dedupeDbBtn">🧹 Nettoyer doublons DB</button>
+          <button type="button" class="btn btn-light" id="checkUpdateDashBtn">🚀 MàJ</button>
           <button type="button" class="btn btn-primary" id="exportRidersExcelBtn">📊 Excel Livreurs</button>
           <button type="button" class="btn btn-teal" id="exportNonDeliveredExcelBtn">📦 Excel Non Livrés</button>
           <button type="button" class="btn btn-slate" id="restoreLocalBtn">💾 Charger en local</button>
+        </div>
+      </div>
+
+      <div id="updateBanner" style="display:none;background:linear-gradient(135deg,#eef2ff,#e0e7ff);border:1px solid #818cf8;border-radius:12px;padding:10px 14px;margin-bottom:14px;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div>
+          <div style="font-size:13px;font-weight:800;color:#1e1b4b;" id="updateBannerTitle">🚀 Nouvelle mise à jour GoFleet Enhancer disponible</div>
+          <div style="font-size:12px;color:#4338ca;margin-top:2px;" id="updateBannerDetail"></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-indigo" id="downloadUpdateDashBtn">⬇️ Télécharger MàJ (.zip)</button>
+          <button type="button" class="btn btn-teal" id="reloadExtensionDashBtn">🔄 Recharger l'extension</button>
         </div>
       </div>
 
@@ -770,6 +783,14 @@
         </div>
 
         <div class="filter-grid">
+          <div class="field">
+            <label for="citySelect">Ville / Hub</label>
+            <select id="citySelect">
+              <option value="mohammedia">Mohammedia (GMH)</option>
+              <option value="casablanca">Casablanca (GOF)</option>
+              <option value="ALL">Toutes les villes</option>
+            </select>
+          </div>
           <div class="field">
             <label for="singleDate">Jour unique</label>
             <input type="date" id="singleDate" />
@@ -793,7 +814,7 @@
           </div>
           <div class="field">
             <label for="parcelInput">Code Colis / Motif (EDL)</label>
-            <input type="text" id="parcelInput" placeholder="Ex: GMH... ou EDL 5" />
+            <input type="text" id="parcelInput" placeholder="Ex: GMH / GOF... ou EDL 5" />
           </div>
           <div class="field">
             <label for="sortSelect">Trier par</label>

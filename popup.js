@@ -2728,6 +2728,8 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // --- Supabase Cloud Database Config & Lookup Module ---
   const dbStatusBadge = document.getElementById("dbStatusBadge");
+  const dbBoxTitle = document.getElementById("dbBoxTitle");
+  const dbCitySelect = document.getElementById("dbCitySelect");
   const openDbDashboardBtn = document.getElementById("openDbDashboardBtn");
   const toggleDbSearchBtn = document.getElementById("toggleDbSearchBtn");
   const toggleDbConfigBtn = document.getElementById("toggleDbConfigBtn");
@@ -2813,6 +2815,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (supabaseUrlInput && !envModeActive) supabaseUrlInput.value = resp.config.url || "";
       if (supabaseKeyInput && !envModeActive) supabaseKeyInput.value = resp.config.key || "";
       if (supabaseAutoSyncCheckbox) supabaseAutoSyncCheckbox.checked = resp.config.autoSync !== false;
+      const activeCity = resp.config.city || "mohammedia";
+      if (dbCitySelect) dbCitySelect.value = activeCity;
+      if (dbBoxTitle) {
+        const cityLbl = activeCity === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)";
+        dbBoxTitle.innerHTML = `<i class="fa-solid fa-database" style="color: #10b981;"></i> Base Cloud (marjane • ${cityLbl})`;
+      }
 
       if (resp.config.geminiApiKey) {
         envGeminiKey = resp.config.geminiApiKey;
@@ -2861,17 +2869,23 @@ document.addEventListener("DOMContentLoaded", async () => {
       saveDbConfigBtn.disabled = true;
       saveDbConfigBtn.textContent = "Test...";
       try {
+        const selectedCity = dbCitySelect?.value || "mohammedia";
         const payloadCfg = envModeActive
-          ? { autoSync: supabaseAutoSyncCheckbox ? supabaseAutoSyncCheckbox.checked : true }
+          ? { autoSync: supabaseAutoSyncCheckbox ? supabaseAutoSyncCheckbox.checked : true, city: selectedCity }
           : {
               url: supabaseUrlInput?.value || "",
               key: supabaseKeyInput?.value || "",
               autoSync: supabaseAutoSyncCheckbox ? supabaseAutoSyncCheckbox.checked : true,
+              city: selectedCity,
             };
         const res = await sendSwDbMessage({
           action: "dbSaveAndTestConfig",
           config: payloadCfg,
         });
+        if (dbBoxTitle) {
+          const cityLbl = (res?.config?.city || selectedCity) === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)";
+          dbBoxTitle.innerHTML = `<i class="fa-solid fa-database" style="color: #10b981;"></i> Base Cloud (marjane • ${cityLbl})`;
+        }
         if (res?.ok) {
           setDbStatusBadge("ok", res?.config?.envConfigured || envModeActive ? "Connecté (ENV)" : "Connecté");
           const bf = res.backfill;
@@ -2927,9 +2941,34 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+  if (dbCitySelect) {
+    dbCitySelect.addEventListener("change", async () => {
+      const c = dbCitySelect.value || "mohammedia";
+      await sendSwDbMessage({ action: "dbSetCity", city: c });
+      if (dbBoxTitle) {
+        const cityLbl = c === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)";
+        dbBoxTitle.innerHTML = `<i class="fa-solid fa-database" style="color: #10b981;"></i> Base Cloud (marjane • ${cityLbl})`;
+      }
+    });
+  }
+
+  // Keep popup city selector synced if content.js auto-detects Casablanca (GOF) or Mohammedia (GMH)
+  if (typeof chrome !== "undefined" && chrome.storage?.onChanged?.addListener) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local" || !changes?.gofleet_city) return;
+      const nextCity = changes.gofleet_city.newValue === "casablanca" ? "casablanca" : "mohammedia";
+      if (dbCitySelect) dbCitySelect.value = nextCity;
+      if (dbBoxTitle) {
+        const cityLbl = nextCity === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)";
+        dbBoxTitle.innerHTML = `<i class="fa-solid fa-database" style="color: #10b981;"></i> Base Cloud (marjane • ${cityLbl})`;
+      }
+    });
+  }
+
   if (openDbDashboardBtn) {
     openDbDashboardBtn.addEventListener("click", () => {
       const qs = new URLSearchParams();
+      if (dbCitySelect?.value) qs.set("city", dbCitySelect.value);
       if (dbDateFromInput?.value) qs.set("dateFrom", dbDateFromInput.value);
       if (dbDateToInput?.value) qs.set("dateTo", dbDateToInput.value);
       if (dbRiderQueryInput?.value) qs.set("rider", dbRiderQueryInput.value.trim());
@@ -3003,8 +3042,9 @@ document.addEventListener("DOMContentLoaded", async () => {
                 .slice(0, 12)
                 .map((p) => {
                   const isAnn = p.category === "annule" || /annul|refus/i.test(p.statut || "");
+                  const meta = [p.client, p.telephone, p.prix].filter(Boolean).join(" • ");
                   return `<div style="font-size:9.5px;color:${isAnn ? "#9f1239" : "#92400e"};background:${isAnn ? "#fff1f2" : "#fffbeb"};padding:2px 5px;border-radius:4px;margin-top:2px;">
-                    <strong>${escHtml(p.colis)}</strong> (${escHtml(p._workDate)}) • ${escHtml(p.statut)}${p.raisonAnnulation ? ` — ${escHtml(p.raisonAnnulation)}` : ""}
+                    <strong>${escHtml(p.colis)}</strong> (${escHtml(p._workDate)}) • ${escHtml(p.statut)}${p.raisonAnnulation ? ` — ${escHtml(p.raisonAnnulation)}` : ""}${meta ? `<br/><span style="color:#334155;">👤 ${escHtml(meta)}</span>` : ""}
                   </div>`;
                 })
                 .join("") + (allParcels.length > 12 ? `<div style="font-size:9.5px;color:#64748b;margin-top:2px;">+${allParcels.length - 12} autre(s)... (ouvrir Vue Multi-Jours)</div>` : "")
@@ -3047,6 +3087,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     dbSearchBtn.textContent = "⏳ Recherche...";
     try {
       const filters = {
+        city: dbCitySelect?.value || "",
         dateFrom: dbDateFromInput?.value || "",
         dateTo: dbDateToInput?.value || "",
         riderQuery: dbRiderQueryInput?.value || "",
@@ -3198,6 +3239,72 @@ document.addEventListener("DOMContentLoaded", async () => {
         dbRestoreLocalBtn.disabled = false;
         dbRestoreLocalBtn.textContent = orig;
       }
+    });
+  }
+
+  // Auto-update status & actions
+  const updateBanner = document.getElementById("updateBanner");
+  const updateBannerTitle = document.getElementById("updateBannerTitle");
+  const updateBannerDetail = document.getElementById("updateBannerDetail");
+  const downloadUpdateBtn = document.getElementById("downloadUpdateBtn");
+  const reloadExtensionBtn = document.getElementById("reloadExtensionBtn");
+  const checkUpdateBtn = document.getElementById("checkUpdateBtn");
+  const updateStatusMsg = document.getElementById("updateStatusMsg");
+  const popupVersionLabel = document.getElementById("popupVersionLabel");
+  try {
+    const ver = chrome.runtime?.getManifest?.()?.version;
+    if (ver && popupVersionLabel) popupVersionLabel.textContent = `Shadow Of Leaf • v${ver}`;
+  } catch (_) {}
+
+  function applyPopupUpdateState(st) {
+    if (!st || !updateBanner) return;
+    if (st.hasUpdate) {
+      updateBanner.style.display = "block";
+      if (updateBannerTitle) {
+        updateBannerTitle.textContent = `🚀 Mise à jour disponible (v${st.remoteVersion || st.localVersion}${st.latestSha ? ` • ${st.latestSha}` : ""})`;
+      }
+      if (updateBannerDetail) {
+        updateBannerDetail.textContent = st.commitMessage
+          ? `${st.commitMessage} — Cliquez Télécharger ZIP ou lancez update-gofleet.bat`
+          : "Nouvelle version disponible sur GitHub (mohammedia).";
+      }
+    } else {
+      updateBanner.style.display = "none";
+    }
+  }
+
+  sendSwDbMessage({ action: "updateGetStatus" }).then((res) => {
+    if (res?.ok && res.state) applyPopupUpdateState(res.state);
+  });
+
+  if (checkUpdateBtn) {
+    checkUpdateBtn.addEventListener("click", async () => {
+      checkUpdateBtn.disabled = true;
+      if (updateStatusMsg) updateStatusMsg.textContent = "⏳...";
+      const res = await sendSwDbMessage({ action: "updateCheckNow" });
+      checkUpdateBtn.disabled = false;
+      if (res?.ok && res.state) {
+        applyPopupUpdateState(res.state);
+        if (updateStatusMsg) {
+          updateStatusMsg.textContent = res.state.hasUpdate ? "🚀 MàJ prête!" : "✅ À jour";
+        }
+      } else if (updateStatusMsg) {
+        updateStatusMsg.textContent = "⚠️ Hors-ligne";
+      }
+    });
+  }
+  if (downloadUpdateBtn) {
+    downloadUpdateBtn.addEventListener("click", async () => {
+      downloadUpdateBtn.disabled = true;
+      downloadUpdateBtn.textContent = "⏳ Téléchargement...";
+      const res = await sendSwDbMessage({ action: "updateDownloadZip" });
+      downloadUpdateBtn.disabled = false;
+      downloadUpdateBtn.textContent = res?.ok ? "✅ ZIP téléchargé" : "❌ Erreur";
+    });
+  }
+  if (reloadExtensionBtn) {
+    reloadExtensionBtn.addEventListener("click", () => {
+      sendSwDbMessage({ action: "updateReloadExtension" });
     });
   }
 });

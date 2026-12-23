@@ -12,6 +12,35 @@ function localIsoOffset(daysDelta = 0) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+function decodeHtmlEntities(str) {
+  return String(str || "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&apos;/gi, "'");
+}
+
+function cleanAddressDisplay(raw) {
+  const s = decodeHtmlEntities(raw).replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  if (/^(?:prix|montant|crbt|client|t[ée]l(?:[ée]phone)?|phone|livreur|statut|motif|raison)\s*[:：]/i.test(s)) {
+    return "";
+  }
+  return s;
+}
+
+function cleanPhoneDisplay(raw) {
+  const s = decodeHtmlEntities(raw).replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  const m = s.match(/(?:\+212|00212|0)[\s.-]*[5-7](?:[\s.-]*\d){8}/);
+  if (m) return m[0].replace(/[\s.-]+/g, "");
+  return s.replace(/^(?:📞|t[ée]l(?:[ée]phone)?|phone)\s*[:：]?\s*/gi, "").trim();
+}
+
 function formatFrDay(iso) {
   const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!m) return String(iso || "");
@@ -37,9 +66,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   const statusNotice = document.getElementById("statusNotice");
   const contentContainer = document.getElementById("contentContainer");
 
+  const citySelect = document.getElementById("citySelect");
   const singleDateInput = document.getElementById("singleDate");
   const dateFromInput = document.getElementById("dateFrom");
   const dateToInput = document.getElementById("dateTo");
+  const enrichParcelsBtn = document.getElementById("enrichParcelsBtn");
   const dedupeDbBtn = document.getElementById("dedupeDbBtn");
   const riderInput = document.getElementById("riderInput");
   const tourneeInput = document.getElementById("tourneeInput");
@@ -136,6 +167,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     dateFromInput.value = localIsoOffset(-14);
     dateToInput.value = localIsoOffset(0);
     syncSingleDateField();
+  }
+  if (qs.get("city") && citySelect) {
+    citySelect.value = qs.get("city");
   }
   if (qs.get("rider")) riderInput.value = qs.get("rider");
   if (qs.get("tournee")) tourneeInput.value = qs.get("tournee");
@@ -906,7 +940,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (state.parcelFilterRider && p._riderName !== state.parcelFilterRider) return false;
       if (state.parcelFilterStatus && p._statutClean !== state.parcelFilterStatus) return false;
       if (qTxt) {
-        const hay = `${p.colis || ""} ${p._riderName} ${p._statutClean} ${p._motifClean} ${p.client || ""} ${p.telephone || ""} ${p._tourneeId}`.toLowerCase();
+        const hay = `${p.colis || ""} ${p._riderName} ${p._statutClean} ${p._motifClean} ${p.client || ""} ${p.telephone || ""} ${p.prix || ""} ${p.adresse || ""} ${p._tourneeId}`.toLowerCase();
         if (!hay.includes(qTxt)) return false;
       }
       return true;
@@ -923,6 +957,13 @@ document.addEventListener("DOMContentLoaded", async () => {
           p._occurrences >= 2
             ? `<span style="margin-left:5px;padding:1px 6px;border-radius:5px;font-size:10px;font-weight:700;background:#ede9fe;color:#5b21b6;" title="Ce code colis apparaît ${p._occurrences} fois sur la période">🔁 ${p._occurrences}j</span>`
             : "";
+        const phoneRaw = cleanPhoneDisplay(p.telephone);
+        const phoneHtml = phoneRaw
+          ? `<a href="tel:${escHtml(phoneRaw)}" style="color:#2563eb;text-decoration:none;font-weight:600;white-space:nowrap;">${escHtml(phoneRaw)}</a>`
+          : "-";
+        const priceHtml = p.prix
+          ? `<strong style="color:#0f172a;white-space:nowrap;">${escHtml(p.prix)}</strong>`
+          : "-";
         return `
           <tr>
             <td class="num" style="color:#64748b;">${idx + 1}</td>
@@ -933,12 +974,15 @@ document.addEventListener("DOMContentLoaded", async () => {
             <td><span style="padding:2px 7px;border-radius:6px;font-size:11px;font-weight:700;${badgeStyle}">${isAnn ? "❌ Annulé" : "⏸️ Ajourné"}</span></td>
             <td>${escHtml(p._statutClean)}</td>
             <td style="color:#334155;">${escHtml(p._motifClean)}</td>
-            <td style="color:#64748b;font-size:11.5px;">${escHtml([p.client, p.telephone].filter(Boolean).join(" • ") || "-")}</td>
+            <td style="color:#0f172a;font-size:12px;">${escHtml(p.client || "-")}</td>
+            <td style="font-size:12px;white-space:nowrap;">${phoneHtml}</td>
+            <td class="num" style="font-size:12px;white-space:nowrap;">${priceHtml}</td>
           </tr>
         `;
       })
       .join("");
 
+    const missingInfoCount = allP.filter((p) => p && p.colis && (!p.client || !cleanPhoneDisplay(p.telephone) || !p.prix)).length;
     contentContainer.innerHTML = `
       <div class="subtoolbar">
         <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
@@ -946,6 +990,7 @@ document.addEventListener("DOMContentLoaded", async () => {
           <button type="button" class="badge-btn p-cat-btn ${state.parcelFilterCat === "ajourne" ? "active" : ""}" data-cat="ajourne">⏸️ Ajournés (${allP.filter((x) => x._cat === "ajourne").length})</button>
           <button type="button" class="badge-btn p-cat-btn ${state.parcelFilterCat === "annule" ? "active" : ""}" data-cat="annule">❌ Annulés (${allP.filter((x) => x._cat === "annule").length})</button>
           <button type="button" class="badge-btn p-cat-btn ${state.parcelFilterCat === "repeat" ? "active" : ""}" data-cat="repeat">🔁 Récidives ≥2j (${analytics.repeatParcelsCount})</button>
+          ${missingInfoCount > 0 ? `<button type="button" class="badge-btn" id="pEnrichMissingBtn" style="background:#eef2ff;color:#4338ca;border-color:#a5b4fc;">👤 Charger ${missingInfoCount} infos GoFleet</button>` : ""}
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <input type="text" id="pQuickSearch" value="${escHtml(state.parcelSearchText)}" placeholder="Filtrer code colis, client, EDL..." style="padding:6px 10px;border-radius:8px;border:1px solid #cbd5e1;font-size:12px;min-width:190px;" />
@@ -981,10 +1026,12 @@ document.addEventListener("DOMContentLoaded", async () => {
               <th>Catégorie</th>
               <th>Statut</th>
               <th>Motif / Raison</th>
-              <th>Client / Tél</th>
+              <th>Client</th>
+              <th>Téléphone</th>
+              <th class="num">Prix</th>
             </tr>
           </thead>
-          <tbody>${rowsHtml || `<tr><td colspan="9" style="text-align:center;padding:24px;color:#64748b;">Aucun colis ne correspond à ce filtre.</td></tr>`}</tbody>
+          <tbody>${rowsHtml || `<tr><td colspan="11" style="text-align:center;padding:24px;color:#64748b;">Aucun colis ne correspond à ce filtre.</td></tr>`}</tbody>
         </table>
       </div>
     `;
@@ -1026,6 +1073,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       pLimSel.addEventListener("change", () => {
         state.parcelLimit = Number(pLimSel.value);
         renderByParcel(analytics);
+      });
+    }
+    const pEnrichBtn = document.getElementById("pEnrichMissingBtn");
+    if (pEnrichBtn) {
+      pEnrichBtn.addEventListener("click", () => {
+        enrichLoadedRowsFromGoFleet({ auto: false });
       });
     }
   }
@@ -1149,6 +1202,13 @@ document.addEventListener("DOMContentLoaded", async () => {
           ? "background:#fff1f2;color:#be123c;"
           : "background:#fffbeb;color:#b45309;";
         const badgeLabel = isAnn ? "❌ Annulé" : "⏸️ Ajourné";
+        const phoneRaw = cleanPhoneDisplay(p.telephone);
+        const phoneHtml = phoneRaw
+          ? `<a href="tel:${escHtml(phoneRaw)}" style="color:#2563eb;text-decoration:none;font-weight:600;white-space:nowrap;">${escHtml(phoneRaw)}</a>`
+          : "-";
+        const priceHtml = p.prix
+          ? `<strong style="color:#0f172a;white-space:nowrap;">${escHtml(p.prix)}</strong>`
+          : "-";
         return `
           <tr>
             <td style="white-space:nowrap;">${escHtml(p._workDate || p.date || "-")}</td>
@@ -1156,6 +1216,9 @@ document.addEventListener("DOMContentLoaded", async () => {
             <td><span style="padding:2px 7px;border-radius:6px;font-size:11px;font-weight:700;${badgeStyle}">${badgeLabel}</span></td>
             <td>${escHtml(p.statut || "-")}</td>
             <td style="color:#334155;">${escHtml(p.raisonAnnulation || "-")}</td>
+            <td style="color:#0f172a;font-size:12px;">${escHtml(p.client || "-")}</td>
+            <td style="font-size:12px;white-space:nowrap;">${phoneHtml}</td>
+            <td class="num" style="font-size:12px;white-space:nowrap;">${priceHtml}</td>
           </tr>
         `;
       })
@@ -1170,6 +1233,9 @@ document.addEventListener("DOMContentLoaded", async () => {
             <th>Catégorie</th>
             <th>Statut</th>
             <th>Motif / Raison</th>
+            <th>Client</th>
+            <th>Téléphone</th>
+            <th class="num">Prix</th>
           </tr>
         </thead>
         <tbody>${rowsHtml}</tbody>
@@ -1410,7 +1476,12 @@ document.addEventListener("DOMContentLoaded", async () => {
             const { aj, an, parcels } = resolveRowCounts(r);
             const uid = `day_${dateIso}_${idx}`;
             const parcelChips = parcels.length > 0
-              ? parcels.map((p) => `<span style="display:inline-block;margin:2px;padding:2px 6px;border-radius:5px;font-size:10.5px;background:#fff1f2;color:#9f1239;border:1px solid #fecdd3;"><strong>${escHtml(p.colis)}</strong>: ${escHtml(p.raisonAnnulation || p.statut || "-")}</span>`).join("")
+              ? parcels
+                  .map((p) => {
+                    const meta = [p.client, cleanPhoneDisplay(p.telephone), p.prix].filter(Boolean).join(" • ");
+                    return `<span style="display:inline-block;margin:2px;padding:3px 7px;border-radius:5px;font-size:10.5px;background:#fff1f2;color:#9f1239;border:1px solid #fecdd3;"><strong>${escHtml(p.colis)}</strong>: ${escHtml(p.raisonAnnulation || p.statut || "-")}${meta ? ` <span style="color:#334155;">(${escHtml(meta)})</span>` : ""}</span>`;
+                  })
+                  .join("")
               : Number(r.non_livree) > 0
                 ? `<span style="color:#b45309;font-size:11px;font-weight:600;">⚠️ ${Number(r.non_livree)} non livré(s) — détails non extraits</span>`
                 : `<span style="color:#059669;font-size:11px;font-weight:600;">✅ 100% livré</span>`;
@@ -1830,8 +1901,15 @@ document.addEventListener("DOMContentLoaded", async () => {
       const questionLine = userQuestion
         ? `\nQuestion précise à traduire en KPI chips + flowSteps : "${userQuestion}"\n`
         : "";
+      const activeHub = citySelect?.value || "mohammedia";
+      const hubContextLabel =
+        activeHub === "ALL"
+          ? "Casablanca (GOF) + Mohammedia (GMH)"
+          : activeHub === "casablanca"
+            ? "Casablanca (GOF)"
+            : "Mohammedia (GMH)";
       const prompt =
-        "Tu es analyste visuel BI pour Marjane Mall (SLA 80%). L'utilisateur VEUT DES SCHÉMAS VISUELS CONCIS (zéro longs paragraphes ! Labels courts <= 5 mots, chiffres précis)." +
+        `Tu es analyste visuel BI pour Marjane Mall — Hub ${hubContextLabel} (SLA 80%). L'utilisateur VEUT DES SCHÉMAS VISUELS CONCIS (zéro longs paragraphes ! Labels courts <= 5 mots, chiffres précis).` +
         questionLine +
         "\nAnalyse TOUT le JSON ci-dessous et retourne UNIQUEMENT ce JSON compact :\n" +
         '{\n  "headline": "string <= 10 mots (verdict chiffré)",\n  "answerSchema": {\n    "title": "string <= 6 mots",\n    "kpiChips": [ { "label": "2-3 mots", "value": "chiffre/%", "tone": "ok|warn|danger|info" } ],\n    "flowSteps": [ { "title": "chiffre + mot", "sub": "2-4 mots", "tone": "info|ok|warn|danger" } ]\n  },\n  "riderBadges": [ { "rider": "NOM", "ratePct": 77.1, "tag": "3-5 mots chiffrés", "status": "ok|watch|critical" } ],\n  "statusFocus": [ { "label": "EDL / Motif court", "count": 10, "pct": 30, "action": "2-3 mots", "tone": "warn|danger" } ],\n  "actionChips": [ { "priority": "P1|P2|P3", "target": "3-5 mots", "metric": "chiffre" } ],\n  "defenseSummaryText": "1-2 phrases courtes factuelles pour copier-coller"\n}\n' +
@@ -1911,12 +1989,23 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
-    dbConnSubtitle.textContent = `Connecté à ${cfgRes.config.url} (table marjane)`;
+    if (citySelect && !qs.get("city") && !citySelect.dataset.userChanged) {
+      citySelect.value = cfgRes.config?.city || "mohammedia";
+    }
+    const activeCity = citySelect?.value || cfgRes.config?.city || "mohammedia";
+    const cityLabel =
+      activeCity === "ALL"
+        ? "Toutes les villes"
+        : activeCity === "casablanca"
+          ? "Casablanca (GOF)"
+          : "Mohammedia (GMH)";
+    dbConnSubtitle.textContent = `Connecté à ${cfgRes.config.url} (table marjane • ${cityLabel})`;
     if (cfgRes.config?.autoSync !== false) {
       await sendSwMessage({ action: "dbAutoBackfillArchive" }).catch(() => null);
       if (mySeq !== state.loadSeq) return;
     }
     const filters = {
+      city: activeCity,
       dateFrom: dateFromInput.value || "",
       dateTo: dateToInput.value || "",
       riderQuery: riderInput.value.trim(),
@@ -1946,10 +2035,13 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     render();
 
+    // Silently enrich missing Client / Téléphone / Prix from GoFleet (TraitementLivreurList / ZoneColisList / GetColisHistorique)
+    enrichLoadedRowsFromGoFleet({ auto: true }).catch(() => null);
+
     if (state.rows.length > 0) {
       const gKey = await resolveDashboardGeminiKey();
       if (mySeq !== state.loadSeq) return;
-      const sig = `${filters.dateFrom}|${filters.dateTo}|${filters.riderQuery}|${filters.tourneeQuery}|${filters.parcelQuery}|${state.rows.length}|${state.lastAnalytics?.total || 0}|${gKey ? "ai" : "local"}`;
+      const sig = `${filters.city}|${filters.dateFrom}|${filters.dateTo}|${filters.riderQuery}|${filters.tourneeQuery}|${filters.parcelQuery}|${state.rows.length}|${state.lastAnalytics?.total || 0}|${gKey ? "ai" : "local"}`;
       if (sig !== state.lastAiDatasetSig) {
         state.lastAiDatasetSig = sig;
         if (gKey) {
@@ -2030,8 +2122,696 @@ document.addEventListener("DOMContentLoaded", async () => {
     renderByRider();
   });
 
+  // =========================================================================
+  // GoFleet Parcel Info Fetcher (ported from TraitementLivreurList / ZoneColisList / GetColisHistorique)
+  // =========================================================================
+  function getOrderRootPrefix(colisCode) {
+    const m = String(colisCode || "").trim().toUpperCase().match(/^((?:GOF|GMH|GMK|GFS|GTG|GRB)\d{9})/);
+    return m ? m[1] : "";
+  }
+
+  function findFieldCaseInsensitive(obj, keys, depth = 0) {
+    if (!obj || typeof obj !== "object" || depth > 3) return null;
+    if (Array.isArray(obj)) {
+      for (const item of obj.slice(0, 5)) {
+        const found = findFieldCaseInsensitive(item, keys, depth + 1);
+        if (found !== null) return found;
+      }
+      return null;
+    }
+    const lowerMap = new Map();
+    for (const [k, v] of Object.entries(obj)) {
+      lowerMap.set(k.toLowerCase(), v);
+    }
+    for (const k of keys) {
+      if (lowerMap.has(k)) {
+        const val = lowerMap.get(k);
+        if (val !== null && val !== undefined && String(val).trim() !== "" && typeof val !== "object") {
+          return val;
+        }
+      }
+    }
+    for (const nestKey of [
+      "colis", "info", "clientinfo", "customer", "destinataire", "data",
+      "client", "livraison", "expedition", "commande", "order", "parcel", "detail", "details",
+    ]) {
+      const sub = lowerMap.get(nestKey);
+      if (sub && typeof sub === "object") {
+        const found = findFieldCaseInsensitive(sub, keys, depth + 1);
+        if (found !== null) return found;
+      }
+    }
+    return null;
+  }
+
+  function extractClientFromGoFleetItem(rootItem) {
+    const val = findFieldCaseInsensitive(rootItem, [
+      "client", "nomclient", "nom_client", "destinataire", "nomdestinataire",
+      "nom_destinataire", "customername", "customer", "clientname",
+      "receivername", "consignee", "nom", "nomcomplet", "fullname",
+      "clientnom", "destinatairenom", "recipient", "recipientname", "nomprenom", "clt",
+    ]);
+    return val ? decodeHtmlEntities(String(val)).replace(/\s+/g, " ").trim() : "";
+  }
+
+  function extractPriceFromGoFleetItem(rootItem) {
+    const val = findFieldCaseInsensitive(rootItem, [
+      "prix", "montant", "crbt", "montantcrbt", "price", "total", "valeur",
+      "montanttotal", "prixtotal", "codamount", "amount", "montantcod", "cod", "crbtmontant",
+    ]);
+    if (val === null) return "";
+    const num = parseFloat(String(val).replace(/[^\d.,]/g, "").replace(",", "."));
+    return !isNaN(num) ? `${num.toFixed(2)} DH` : String(val).trim();
+  }
+
+  function extractPhoneFromGoFleetItem(rootItem) {
+    const val = findFieldCaseInsensitive(rootItem, [
+      "telephone", "telephoneclient", "telephone_client", "tel", "phone",
+      "clientphone", "customerphone", "receiverphone", "mobile", "gsm",
+      "numerotelephone", "telephone1", "tel1", "tel2", "portable", "numero",
+    ]);
+    return val ? cleanPhoneDisplay(val) : "";
+  }
+
+  function extractAddressFromGoFleetItem(rootItem) {
+    const val = findFieldCaseInsensitive(rootItem, [
+      "adresse", "adresseclient", "adresse_client", "adressedestinataire",
+      "adresse_destinataire", "address", "customeraddress", "deliveryaddress",
+      "destination",
+    ]);
+    return val ? cleanAddressDisplay(val) : "";
+  }
+
+  function indexParcelCardsFromHtml(html, targetMap) {
+    if (!html || typeof html !== "string") return 0;
+    let added = 0;
+    const isFieldLabelOnly = (val) =>
+      /^(?:prix|montant|crbt|client|t[ée]l(?:[ée]phone)?|phone|adresse|livreur|statut|motif|raison)\s*[:：]/i.test(String(val || "").trim());
+    const addItem = (colisNum, client, price, address, phone) => {
+      if (!colisNum) return;
+      const cleanCode = String(colisNum).trim().toUpperCase();
+      if (!cleanCode) return;
+      const baseCode = cleanCode.replace(/A$/, "");
+      let fmtPrice = String(price || "").trim();
+      if (fmtPrice) {
+        const num = parseFloat(fmtPrice.replace(/[^\d.,]/g, "").replace(",", "."));
+        if (!isNaN(num)) fmtPrice = `${num.toFixed(2)} DH`;
+      }
+      const clClean = decodeHtmlEntities(client || "").replace(/\s+/g, " ").trim();
+      const safeClient = clClean && !isFieldLabelOnly(clClean) ? clClean : "";
+      const safeAddr = cleanAddressDisplay(address);
+      const safePhone = cleanPhoneDisplay(phone);
+      if (!safeClient && !safePhone && !fmtPrice && !safeAddr) return;
+      const prev = targetMap[cleanCode] || targetMap[baseCode] || targetMap[`${baseCode}A`] || {};
+      const item = {
+        colis: cleanCode,
+        client: safeClient || prev.client || "",
+        phone: safePhone || prev.phone || "",
+        price: fmtPrice || prev.price || "",
+        address: safeAddr || prev.address || "",
+      };
+      targetMap[cleanCode] = item;
+      targetMap[baseCode] = item;
+      if (!/[A-Z]$/i.test(baseCode)) targetMap[`${baseCode}A`] = item;
+      added++;
+    };
+
+    if (typeof DOMParser !== "undefined") {
+      try {
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const cards = Array.from(
+          doc.querySelectorAll(".js-colis-details-row, .js-colis-data, #js-colis-list-infos .card, .card-custom")
+        );
+        cards.forEach((card) => {
+          const hEl = card.querySelector(".text-green, h6.style-87, .card-header");
+          const hTxt = hEl ? hEl.textContent || "" : "";
+          const fullTxt = card.textContent || "";
+          const matchCode = (s) =>
+            s.match(/(?:Colis\s*N°|N°\s*Colis)\s*[:：]?\s*([A-Za-z0-9]+)/i) ||
+            s.match(/\b((?:GOF|GMH|GMK|GFS|GTG|GRB)[0-9A-Z]{6,})\b/i);
+          const cm = matchCode(hTxt) || matchCode(fullTxt);
+          if (!cm) return;
+          let client = "", phone = "", address = "", price = "";
+          const nodes = Array.from(card.querySelectorAll(".card-body div, div.mb-1, div, p, span, li, td, th, dt, dd, label, strong, b"));
+          nodes.forEach((d) => {
+            const t = (d.textContent || "").replace(/\s+/g, " ").trim();
+            if (!client && /^(?:client|destinataire)\s*(?:[:：]|$)/i.test(t)) {
+              const v = t.replace(/^(?:client|destinataire)\s*[:：]?\s*/i, "").trim() || (d.nextElementSibling?.textContent || "").replace(/\s+/g, " ").trim();
+              if (v && !isFieldLabelOnly(v)) client = v;
+            } else if (!phone && /^T[ée]l(?:[ée]phone)?\s*(?:[:：]|$)/i.test(t)) {
+              const v = t.replace(/^T[ée]l(?:[ée]phone)?\s*[:：]?\s*/i, "").trim() || (d.nextElementSibling?.textContent || "").replace(/\s+/g, " ").trim();
+              if (v && !isFieldLabelOnly(v)) phone = cleanPhoneDisplay(v);
+            } else if (!address && /^Adresse\s*(?:[:：]|$)/i.test(t)) {
+              const v = t.replace(/^Adresse\s*[:：]?\s*/i, "").trim() || (d.nextElementSibling?.textContent || "").replace(/\s+/g, " ").trim();
+              address = cleanAddressDisplay(v);
+            } else if (!price && /^(?:Prix|Montant|CRBT)\s*(?:[:：]|$)/i.test(t)) {
+              const v = t.replace(/^(?:Prix|Montant|CRBT)\s*[:：]?\s*/i, "").trim() || (d.nextElementSibling?.textContent || "").replace(/\s+/g, " ").trim();
+              if (v && !isFieldLabelOnly(v)) price = v;
+            }
+          });
+          if (!phone) {
+            const phEl = card.querySelector("a[href^='tel:']");
+            if (phEl) phone = cleanPhoneDisplay(phEl.getAttribute("href")?.replace(/^tel:/i, "") || phEl.textContent);
+          }
+          addItem(cm[1], client, price, address, phone);
+        });
+
+        // Table fallback (DataTables / tabular views on TraitementLivreurList, TraitementRetour or ZoneColisList)
+        const tables = Array.from(doc.querySelectorAll("table"));
+        for (const table of tables) {
+          const rows = Array.from(table.querySelectorAll("tr"));
+          if (rows.length < 2) continue;
+          let headerRowIdx = -1;
+          const colMap = { colis: -1, client: -1, price: -1, address: -1, phone: -1 };
+          for (let r = 0; r < Math.min(rows.length, 6); r++) {
+            const cells = Array.from(rows[r].querySelectorAll("th, td"));
+            const cleanTexts = cells.map((c) =>
+              (c.textContent || "").trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+            );
+            const colisIdx = cleanTexts.findIndex((t) =>
+              t.includes("colis") || t.includes("code barre") || t.includes("cab") || t.includes("tracking") || t.includes("envoi") || t.includes("expedition") || t === "code" || t.includes("code ")
+            );
+            if (colisIdx !== -1) {
+              headerRowIdx = r;
+              colMap.colis = colisIdx;
+              colMap.client = cleanTexts.findIndex((t) => t.includes("client") || t.includes("destinataire") || t.includes("nom"));
+              colMap.price = cleanTexts.findIndex((t) => t.includes("prix") || t.includes("montant") || t.includes("crbt") || t.includes("total"));
+              colMap.address = cleanTexts.findIndex((t) => t.includes("adresse") || t.includes("destination") || t.includes("ville"));
+              colMap.phone = cleanTexts.findIndex((t) => t.includes("tel") || t.includes("phone") || t.includes("contact") || t.includes("gsm") || t.includes("mobile"));
+              break;
+            }
+          }
+          if (headerRowIdx === -1) continue;
+          for (const row of rows.slice(headerRowIdx + 1)) {
+            const cells = Array.from(row.querySelectorAll("td, th"));
+            let code = colMap.colis !== -1 && cells[colMap.colis] ? cells[colMap.colis].textContent.trim() : "";
+            const cm = code.match(/\b((?:GOF|GMH|GMK|GFS|GTG|GRB)[0-9A-Z]+)\b/i) || code.match(/\b(\d{10,24})\b/);
+            if (cm) code = cm[1];
+            if (!code) continue;
+            addItem(
+              code,
+              colMap.client !== -1 && cells[colMap.client] ? cells[colMap.client].textContent : "",
+              colMap.price !== -1 && cells[colMap.price] ? cells[colMap.price].textContent : "",
+              colMap.address !== -1 && cells[colMap.address] ? cells[colMap.address].textContent : "",
+              colMap.phone !== -1 && cells[colMap.phone] ? cells[colMap.phone].textContent : ""
+            );
+          }
+        }
+      } catch (_) {}
+    }
+
+    // Regex fallback for raw HTML card snippets — keep inline tags (<b>Client :</b> <span>...</span>) on the same line,
+    // break only on block tags so empty fields still NEVER swallow the next line!
+    const normalizedText = decodeHtmlEntities(
+      html
+        .replace(/<script[\s\S]*?<\/script>/gi, "\n")
+        .replace(/<style[\s\S]*?<\/style>/gi, "\n")
+        .replace(/<\/?(?:div|p|tr|li|br|hr|h[1-6]|section|article|header|footer|table|tbody|thead|dt|dd)\b[^>]*>/gi, "\n")
+        .replace(/<[^>]+>/g, " ")
+    ).replace(/[ \t]+/g, " ");
+
+    const cardRegex = /(?:Colis\s*N°|N°\s*Colis)\s*[:：]?\s*([A-Za-z0-9]+)([\s\S]{0,1800}?)(?=(?:Colis\s*N°|N°\s*Colis)|$)/gi;
+    let m;
+    while ((m = cardRegex.exec(normalizedText)) !== null) {
+      const block = m[2];
+      const cl = block.match(/(?:Client|Destinataire)[ \t]*[:：][ \t]*([^\r\n]+)/i);
+      const tl = block.match(/T[ée]l(?:[ée]phone)?[ \t]*[:：][ \t]*([^\r\n]+)/i);
+      const ad = block.match(/Adresse[ \t]*[:：][ \t]*([^\r\n]+)/i);
+      const pr = block.match(/(?:Prix|Montant|CRBT)[ \t]*[:：][ \t]*([\d \t.,]+)/i);
+      if (cl || tl || ad || pr) {
+        addItem(m[1], cl?.[1], pr?.[1], ad?.[1], tl?.[1]);
+      }
+    }
+    return added;
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+    if (typeof AbortController === "undefined") {
+      return fetch(url, options);
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: ctrl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  let dashZoneCache = { at: 0, map: {}, diag: null };
+  async function fetchGoFleetBulkParcelMap({ forceFresh = false, tourneeIds = [], dates = [] } = {}) {
+    if (!forceFresh && Date.now() - dashZoneCache.at < 3 * 60 * 1000 && Object.keys(dashZoneCache.map).length > 0) {
+      return { ok: true, loginRequired: false, map: dashZoneCache.map, diag: dashZoneCache.diag };
+    }
+    const map = {};
+    let loginRequired = false;
+    const discoveredZoneIds = new Set(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]);
+    const discoveredTourneeIds = new Set(
+      (Array.isArray(tourneeIds) ? tourneeIds : [])
+        .map((id) => String(id || "").trim())
+        .filter((id) => /^\d+$/.test(id))
+    );
+    const baseUrls = [
+      "https://tms.marjanemall.ma/Caissier/Caissier/TraitementLivreurList",
+      "https://tms.marjanemall.ma/Hub/Consultation/ZoneColisList",
+      "https://tms.marjanemall.ma/Hub/TraitementRetour",
+    ];
+    if (forceFresh && Array.isArray(dates) && dates.length > 0) {
+      const uniqueDates = Array.from(new Set(dates.map((d) => String(d || "").trim()).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)))).slice(0, 10);
+      for (const dIso of uniqueDates) {
+        baseUrls.push(`https://tms.marjanemall.ma/Caissier/Caissier/TraitementLivreurList?dateFilter=${encodeURIComponent(dIso)}`);
+      }
+    }
+    let listCards = 0;
+    let bCursor = 0;
+    const baseWorker = async () => {
+      while (bCursor < baseUrls.length && !loginRequired) {
+        const url = baseUrls[bCursor++];
+        try {
+          const resp = await fetchWithTimeout(url, { credentials: "include" }, 10000);
+          if ((resp.url || "").toLowerCase().includes("/account/login")) {
+            loginRequired = true;
+            break;
+          }
+          if (!resp.ok) continue;
+          const html = await resp.text();
+          if (/input[^>]+type=["']password["']/i.test(html)) {
+            loginRequired = true;
+            break;
+          }
+          listCards += indexParcelCardsFromHtml(html, map);
+          // Discover all available zoneIds from links, attributes, JS config & <select> options
+          for (const zm of html.matchAll(/(?:zoneId|zone_id|ZoneId)["']?\s*[:=]\s*["']?(\d+)/gi)) {
+            if (zm[1]) discoveredZoneIds.add(String(zm[1]));
+          }
+          const zSel = html.match(/<select[^>]*(?:zone)[^>]*>([\s\S]*?)<\/select>/i);
+          if (zSel && zSel[1]) {
+            for (const om of zSel[1].matchAll(/value=["']?(\d+)["']?/gi)) {
+              if (om[1]) discoveredZoneIds.add(String(om[1]));
+            }
+          }
+          // Discover TraitementLivreurExcute?TourneeId=... links on TraitementLivreurList
+          for (const tm of html.matchAll(/(?:TournneId|TourneeId)=(\d+)/gi)) {
+            if (tm[1]) discoveredTourneeIds.add(String(tm[1]));
+          }
+        } catch (_) {}
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(4, baseUrls.length) }, () => baseWorker()));
+
+    let zonesScanned = [];
+    let zoneCards = 0;
+    if (!loginRequired) {
+      zonesScanned = Array.from(discoveredZoneIds).slice(0, 30);
+      await Promise.all(
+        zonesScanned.map(async (zId) => {
+          try {
+            const resp = await fetchWithTimeout(
+              `https://tms.marjanemall.ma/Hub/Consultation/ZoneColisList?zoneId=${encodeURIComponent(zId)}`,
+              { credentials: "include" },
+              10000
+            );
+            if (!resp.ok || (resp.url || "").toLowerCase().includes("/account/login")) return;
+            const html = await resp.text();
+            if (/input[^>]+type=["']password["']/i.test(html)) return;
+            zoneCards += indexParcelCardsFromHtml(html, map);
+          } catch (_) {}
+        })
+      );
+    }
+
+    let tourneesScanned = 0;
+    let tourneeCards = 0;
+    if (!loginRequired && discoveredTourneeIds.size > 0) {
+      const tList = Array.from(discoveredTourneeIds).slice(0, forceFresh ? 100 : 6);
+      let tCursor = 0;
+      const tWorker = async () => {
+        while (tCursor < tList.length) {
+          const tid = tList[tCursor++];
+          try {
+            const resp = await fetchWithTimeout(
+              `https://tms.marjanemall.ma/Caissier/Caissier/TraitementLivreurExcute?TourneeId=${encodeURIComponent(tid)}`,
+              { credentials: "include" },
+              10000
+            );
+            if (!resp.ok || (resp.url || "").toLowerCase().includes("/account/login")) continue;
+            const html = await resp.text();
+            if (/input[^>]+type=["']password["']/i.test(html)) continue;
+            tourneesScanned++;
+            tourneeCards += indexParcelCardsFromHtml(html, map);
+          } catch (_) {}
+        }
+      };
+      await Promise.all(Array.from({ length: Math.min(4, tList.length) }, () => tWorker()));
+    }
+
+    const diag = {
+      listCards,
+      zoneCards,
+      zonesScanned: zonesScanned.length,
+      tourneesScanned,
+      tourneeCards,
+      indexedCodes: Object.keys(map).length,
+    };
+    if (Object.keys(map).length > 0) {
+      dashZoneCache = { at: Date.now(), map, diag };
+    }
+    return { ok: !loginRequired, loginRequired, map, diag };
+  }
+
+  async function fetchParcelDetailFromGoFleetApi(colisCode) {
+    const rawCode = String(colisCode || "").trim().toUpperCase();
+    if (!rawCode) return { ok: false };
+    // Send exact code for multi-parcel letters (B/C/D/E); only append A if code ends with a digit
+    const apiCode = /[A-Z]$/i.test(rawCode) ? rawCode : `${rawCode}A`;
+    try {
+      const resp = await fetchWithTimeout(
+        `https://tms.marjanemall.ma/AffectationLivreur/Affectation/GetColisHistorique?cab=${encodeURIComponent(apiCode)}`,
+        { credentials: "include" },
+        8000
+      );
+      if ((resp.url || "").toLowerCase().includes("/account/login")) {
+        return { ok: false, loginRequired: true };
+      }
+      if (!resp.ok) return { ok: false };
+      const json = await resp.json();
+      const rawData = json ? (json.data ?? json.Data) : null;
+      const isSuccess = Boolean(json && (json.Success || json.success || rawData));
+      if (!isSuccess || !rawData) return { ok: false };
+      let rootItem = null;
+      if (Array.isArray(rawData)) {
+        rootItem =
+          rawData.find(
+            (d) =>
+              (d.ColisNum || d.colisNum || "").trim().toUpperCase() === apiCode ||
+              (d.TrackingCode || d.trackingCode || "").trim().toUpperCase() === apiCode ||
+              (d.ColisNum || d.colisNum || "").trim().toUpperCase() === rawCode ||
+              (d.TrackingCode || d.trackingCode || "").trim().toUpperCase() === rawCode
+          ) || rawData[0];
+      } else if (typeof rawData === "object") {
+        rootItem = rawData;
+      }
+      if (!rootItem) return { ok: false };
+      return {
+        ok: true,
+        client: extractClientFromGoFleetItem(rootItem),
+        telephone: extractPhoneFromGoFleetItem(rootItem),
+        prix: extractPriceFromGoFleetItem(rootItem),
+        adresse: extractAddressFromGoFleetItem(rootItem),
+      };
+    } catch (_) {
+      return { ok: false };
+    }
+  }
+
+  let enrichPromise = null;
+  async function enrichLoadedRowsFromGoFleet({ auto = false } = {}) {
+    if (enrichPromise) {
+      if (!auto) await enrichPromise;
+      else return;
+    }
+    const targetRows = state.rows;
+    if (targetRows.length === 0) return;
+    const missingTargets = [];
+    const missingTourneeIds = new Set();
+    const missingDates = new Set();
+    targetRows.forEach((row, rIdx) => {
+      const list = Array.isArray(row.non_delivered_parcels) ? row.non_delivered_parcels : [];
+      list.forEach((p, pIdx) => {
+        if (p && p.colis && (!p.client || !cleanPhoneDisplay(p.telephone) || !p.prix)) {
+          missingTargets.push({ rIdx, row, parcel: p, pIdx, code: String(p.colis).trim().toUpperCase() });
+          if (row.tournee_id && /^\d+$/.test(String(row.tournee_id).trim())) {
+            missingTourneeIds.add(String(row.tournee_id).trim());
+          }
+          if (row.work_date) missingDates.add(String(row.work_date).trim());
+        }
+      });
+    });
+    if (missingTargets.length === 0) {
+      if (!auto) showNotice("info", "✅ Tous les colis affichés ont déjà Client, Téléphone et Prix.");
+      return;
+    }
+
+    const run = async () => {
+    const origBtnText = enrichParcelsBtn ? enrichParcelsBtn.textContent : "";
+    if (enrichParcelsBtn && !auto) {
+      enrichParcelsBtn.disabled = true;
+      enrichParcelsBtn.textContent = "⏳ GoFleet...";
+    }
+    try {
+      if (!auto) {
+        showNotice("info", `🔄 Connexion à GoFleet (TraitementLivreurList / ZoneColisList / Tournées) pour enrichir ${missingTargets.length} colis...`);
+      }
+
+      // Step 0: Collect already-known parcel info across ALL loaded rows so duplicate codes & same-order siblings propagate
+      const knownByCode = {};
+      const knownByOrderRoot = {};
+      const recordOrderRoot = (codeStr, cl, ph, ad) => {
+        const root = getOrderRootPrefix(codeStr);
+        if (!root || (!cl && !ph && !ad)) return;
+        const prev = knownByOrderRoot[root] || {};
+        knownByOrderRoot[root] = {
+          client: prev.client || cl || "",
+          phone: prev.phone || ph || "",
+          address: prev.address || ad || "",
+        };
+      };
+      targetRows.forEach((row) => {
+        (Array.isArray(row.non_delivered_parcels) ? row.non_delivered_parcels : []).forEach((p) => {
+          if (!p || !p.colis) return;
+          const code = String(p.colis).trim().toUpperCase();
+          const base = code.replace(/A$/, "");
+          const cl = decodeHtmlEntities(p.client || "").trim();
+          const ph = cleanPhoneDisplay(p.telephone);
+          const pr = String(p.prix || "").trim();
+          const ad = cleanAddressDisplay(p.adresse);
+          if (cl || ph || pr || ad) {
+            const prev = knownByCode[base] || {};
+            knownByCode[base] = {
+              client: prev.client || cl,
+              phone: prev.phone || ph,
+              price: prev.price || pr,
+              address: prev.address || ad,
+            };
+            recordOrderRoot(code, cl, ph, ad);
+          }
+        });
+      });
+
+      const bulk = await fetchGoFleetBulkParcelMap({
+        forceFresh: !auto,
+        tourneeIds: Array.from(missingTourneeIds),
+        dates: Array.from(missingDates),
+      });
+      if (bulk.loginRequired) {
+        if (!auto) {
+          showNotice("warn", "⚠️ Session GoFleet expirée — connectez-vous d'abord sur tms.marjanemall.ma puis réessayez.");
+        }
+        return;
+      }
+      // Also index bulk HTML results by order root (client/phone/address only, never price)
+      Object.values(bulk.map || {}).forEach((bItem) => {
+        if (bItem && bItem.colis) {
+          recordOrderRoot(bItem.colis, bItem.client, bItem.phone, bItem.address);
+        }
+      });
+
+      const dirtyRows = new Set();
+      let enrichedCount = 0;
+
+      // Also sanitize any HTML-encoded phones ("&#x2B;212...") or newline-bleed addresses ("Prix : ...")
+      targetRows.forEach((row) => {
+        (Array.isArray(row.non_delivered_parcels) ? row.non_delivered_parcels : []).forEach((p) => {
+          if (!p) return;
+          if (p.telephone) {
+            const cleanedTel = cleanPhoneDisplay(p.telephone);
+            if (cleanedTel && cleanedTel !== String(p.telephone)) {
+              p.telephone = cleanedTel;
+              dirtyRows.add(row);
+            }
+          }
+          if (p.adresse) {
+            const cleanedAddr = cleanAddressDisplay(p.adresse);
+            if (cleanedAddr !== String(p.adresse)) {
+              p.adresse = cleanedAddr;
+              dirtyRows.add(row);
+            }
+          }
+        });
+      });
+
+      // Step 1: fast bulk match from knownByCode + TraitementLivreurList + ALL ZoneColisList zones + TraitementLivreurExcute + order-root siblings
+      const stillMissingByCode = new Map();
+      for (const t of missingTargets) {
+        const p = t.parcel;
+        const baseCode = t.code.replace(/A$/, "");
+        const exactInfo =
+          bulk.map[t.code] ||
+          bulk.map[baseCode] ||
+          (!/[A-Z]$/i.test(baseCode) ? bulk.map[`${baseCode}A`] : null) ||
+          knownByCode[baseCode] ||
+          null;
+        const rootInfo = knownByOrderRoot[getOrderRootPrefix(t.code)] || null;
+        let changed = false;
+        if (exactInfo) {
+          const ic = decodeHtmlEntities(exactInfo.client || "").trim();
+          const ip = cleanPhoneDisplay(exactInfo.phone || "");
+          const ipr = String(exactInfo.price || "").trim();
+          const ia = cleanAddressDisplay(exactInfo.address || "");
+          if (!p.client && ic) { p.client = ic; changed = true; }
+          if (!cleanPhoneDisplay(p.telephone) && ip) { p.telephone = ip; changed = true; }
+          if (!p.prix && ipr) { p.prix = ipr; changed = true; }
+          if (!cleanAddressDisplay(p.adresse) && ia) { p.adresse = ia; changed = true; }
+        }
+        if (rootInfo) {
+          const rc = decodeHtmlEntities(rootInfo.client || "").trim();
+          const rp = cleanPhoneDisplay(rootInfo.phone || "");
+          const ra = cleanAddressDisplay(rootInfo.address || "");
+          if (!p.client && rc) { p.client = rc; changed = true; }
+          if (!cleanPhoneDisplay(p.telephone) && rp) { p.telephone = rp; changed = true; }
+          if (!cleanAddressDisplay(p.adresse) && ra) { p.adresse = ra; changed = true; }
+        }
+        if (changed) {
+          dirtyRows.add(t.row);
+          enrichedCount++;
+        }
+        if (!p.client || !cleanPhoneDisplay(p.telephone) || !p.prix) {
+          if (!stillMissingByCode.has(baseCode)) stillMissingByCode.set(baseCode, []);
+          stillMissingByCode.get(baseCode).push(t);
+        }
+      }
+
+      // Render Step 1 bulk & order-sibling hits immediately without waiting for per-parcel API queue
+      if ((enrichedCount > 0 || dirtyRows.size > 0) && targetRows === state.rows) {
+        render();
+      }
+
+      // Step 2: per-unique-parcel lookup via GetColisHistorique?cab=... (exact code, propagated to ALL rows sharing that code!)
+      const uniqueCodes = Array.from(stillMissingByCode.keys());
+      const cap = auto ? Math.min(25, uniqueCodes.length) : uniqueCodes.length;
+      const queue = uniqueCodes.slice(0, cap);
+      let done = 0;
+      let apiHits = 0;
+      let loginAborted = false;
+      let cursor = 0;
+      const worker = async () => {
+        while (cursor < queue.length && !loginAborted) {
+          const baseCode = queue[cursor++];
+          const d = await fetchParcelDetailFromGoFleetApi(baseCode);
+          done++;
+          if (d.loginRequired) {
+            loginAborted = true;
+            break;
+          }
+          if (d.ok && (d.client || d.telephone || d.prix || d.adresse)) {
+            apiHits++;
+            recordOrderRoot(baseCode, d.client, d.telephone, d.adresse);
+            const targets = stillMissingByCode.get(baseCode) || [];
+            for (const t of targets) {
+              const p = t.parcel;
+              let changed = false;
+              const dc = decodeHtmlEntities(d.client || "").trim();
+              const dp = cleanPhoneDisplay(d.telephone || "");
+              const da = cleanAddressDisplay(d.adresse || "");
+              if (!p.client && dc) { p.client = dc; changed = true; }
+              if (!cleanPhoneDisplay(p.telephone) && dp) { p.telephone = dp; changed = true; }
+              if (!p.prix && d.prix) { p.prix = d.prix; changed = true; }
+              if (!cleanAddressDisplay(p.adresse) && da) { p.adresse = da; changed = true; }
+              if (changed) {
+                dirtyRows.add(t.row);
+                enrichedCount++;
+              }
+            }
+          }
+          if (!auto && done % 5 === 0) {
+            showNotice("info", `⏳ Enrichissement GoFleet : ${done} / ${queue.length} codes uniques (${enrichedCount} colis mis à jour)...`);
+          }
+        }
+      };
+      if (queue.length > 0) {
+        await Promise.all(Array.from({ length: Math.min(5, queue.length) }, () => worker()));
+      }
+
+      // Step 2b: Apply newly discovered order-root client/phone info to any remaining sibling parcels
+      for (const t of missingTargets) {
+        const p = t.parcel;
+        const rootInfo = knownByOrderRoot[getOrderRootPrefix(t.code)] || null;
+        if (!rootInfo) continue;
+        let changed = false;
+        if (!p.client && rootInfo.client) { p.client = rootInfo.client; changed = true; }
+        if (!cleanPhoneDisplay(p.telephone) && rootInfo.phone) { p.telephone = rootInfo.phone; changed = true; }
+        if (!cleanAddressDisplay(p.adresse) && rootInfo.address) { p.adresse = rootInfo.address; changed = true; }
+        if (changed) {
+          dirtyRows.add(t.row);
+          enrichedCount++;
+        }
+      }
+
+      if (loginAborted && !auto) {
+        showNotice("warn", "⚠️ Session GoFleet requise — connectez-vous sur tms.marjanemall.ma puis cliquez sur 👤 Infos Colis GoFleet.");
+      }
+
+      // Step 3: persist enriched rows back to Supabase (non-destructive merge)
+      for (const row of dirtyRows) {
+        await sendSwMessage({
+          action: "dbSaveNonDelivered",
+          dateIso: row.work_date,
+          city: row.city || "",
+          ridersMap: {
+            [row.rider_name]: {
+              livreur: row.rider_name,
+              tourneeId: row.tournee_id || "N/A",
+              dateIso: row.work_date,
+              deliveredCount: Number(row.livree) || 0,
+              totalCount: Number(row.total_colis) || 0,
+              parcels: row.non_delivered_parcels,
+              fromCache: false,
+            },
+          },
+          requireAutoSync: false,
+        }).catch(() => null);
+      }
+
+      const dInfo = bulk.diag || {};
+      const diagTxt = `Sources GoFleet : ${dInfo.listCards || 0} fiches listes, ${dInfo.zoneCards || 0} fiches zones (${dInfo.zonesScanned || 0} zones), ${dInfo.tourneeCards || 0} fiches tournées (${dInfo.tourneesScanned || 0} tournées), API ${apiHits}/${queue.length}`;
+
+      if (enrichedCount > 0 || dirtyRows.size > 0) {
+        const remainingMissing = targetRows.reduce(
+          (acc, row) =>
+            acc +
+            (Array.isArray(row.non_delivered_parcels)
+              ? row.non_delivered_parcels.filter((p) => p && p.colis && (!p.client || !cleanPhoneDisplay(p.telephone) || !p.prix)).length
+              : 0),
+          0
+        );
+        if (targetRows === state.rows) render();
+        showNotice(
+          "info",
+          `✅ ${enrichedCount} colis enrichi(s) sauvegardé(s) (${dirtyRows.size} ligne(s)) • ${diagTxt}${remainingMissing > 0 ? ` • ${remainingMissing} non exposés par GoFleet (colis refusés/clôturés ou autre hub)` : ""}.`
+        );
+      } else if (!auto && !loginAborted) {
+        showNotice(
+          "warn",
+          `ℹ️ Aucune nouvelle info trouvée (${diagTxt}). Les colis restants sont déjà clôturés/retournés ou appartiennent à un autre compte GoFleet (ex: Casa vs Mohammedia).`
+        );
+      }
+    } finally {
+      enrichPromise = null;
+      if (enrichParcelsBtn && !auto) {
+        enrichParcelsBtn.disabled = false;
+        enrichParcelsBtn.textContent = origBtnText;
+      }
+    }
+    };
+    enrichPromise = run();
+    return enrichPromise;
+  }
+
   document.getElementById("applyFiltersBtn").addEventListener("click", loadFromDatabase);
   document.getElementById("refreshBtn").addEventListener("click", loadFromDatabase);
+  if (enrichParcelsBtn) {
+    enrichParcelsBtn.addEventListener("click", () => enrichLoadedRowsFromGoFleet({ auto: false }));
+  }
   if (dedupeDbBtn) {
     dedupeDbBtn.addEventListener("click", async () => {
       const origText = dedupeDbBtn.textContent;
@@ -2074,6 +2854,13 @@ document.addEventListener("DOMContentLoaded", async () => {
         presetBtns.forEach((b) => b.classList.toggle("active", b.dataset.days === "ALL"));
       }
       return loadFromDatabase();
+    });
+  }
+  if (citySelect) {
+    citySelect.addEventListener("change", () => {
+      citySelect.dataset.userChanged = "1";
+      state.lastAiDatasetSig = "";
+      loadFromDatabase();
     });
   }
   [dateFromInput, dateToInput].forEach((inp) => {
@@ -2381,6 +3168,68 @@ document.addEventListener("DOMContentLoaded", async () => {
       alert(`❌ ${res?.message || "Erreur lors du chargement."}`);
     }
   });
+
+  // Auto-update status & controls
+  const updateBanner = document.getElementById("updateBanner");
+  const updateBannerTitle = document.getElementById("updateBannerTitle");
+  const updateBannerDetail = document.getElementById("updateBannerDetail");
+  const checkUpdateDashBtn = document.getElementById("checkUpdateDashBtn");
+  const downloadUpdateDashBtn = document.getElementById("downloadUpdateDashBtn");
+  const reloadExtensionDashBtn = document.getElementById("reloadExtensionDashBtn");
+
+  function applyDashboardUpdateState(st) {
+    if (!st || !updateBanner) return;
+    if (st.hasUpdate) {
+      updateBanner.style.display = "flex";
+      if (updateBannerTitle) {
+        updateBannerTitle.textContent = `🚀 Mise à jour GoFleet disponible (v${st.remoteVersion || st.localVersion}${st.latestSha ? ` • ${st.latestSha}` : ""})`;
+      }
+      if (updateBannerDetail) {
+        updateBannerDetail.textContent = st.commitMessage
+          ? `${st.commitMessage} — Téléchargez le ZIP ou lancez update-gofleet.bat puis rechargez l'extension.`
+          : "Nouvelle version disponible sur GitHub (mohammedia).";
+      }
+    } else {
+      updateBanner.style.display = "none";
+    }
+  }
+
+  sendSwMessage({ action: "updateGetStatus" }).then((res) => {
+    if (res?.ok && res.state) applyDashboardUpdateState(res.state);
+  });
+
+  if (checkUpdateDashBtn) {
+    checkUpdateDashBtn.addEventListener("click", async () => {
+      const orig = checkUpdateDashBtn.textContent;
+      checkUpdateDashBtn.disabled = true;
+      checkUpdateDashBtn.textContent = "⏳ Vérif...";
+      const res = await sendSwMessage({ action: "updateCheckNow" });
+      checkUpdateDashBtn.disabled = false;
+      checkUpdateDashBtn.textContent = orig;
+      if (res?.ok && res.state) {
+        applyDashboardUpdateState(res.state);
+        if (!res.state.hasUpdate) {
+          showNotice("info", `✅ GoFleet Enhancer v${res.state.localVersion} est à jour (${res.state.latestSha || "mohammedia"}).`);
+        }
+      } else {
+        showNotice("warn", `⚠️ Impossible de vérifier les mises à jour : ${res?.error || "Hors-ligne"}`);
+      }
+    });
+  }
+  if (downloadUpdateDashBtn) {
+    downloadUpdateDashBtn.addEventListener("click", async () => {
+      downloadUpdateDashBtn.disabled = true;
+      downloadUpdateDashBtn.textContent = "⏳ Téléchargement...";
+      const res = await sendSwMessage({ action: "updateDownloadZip" });
+      downloadUpdateDashBtn.disabled = false;
+      downloadUpdateDashBtn.textContent = res?.ok ? "✅ ZIP téléchargé" : "❌ Erreur";
+    });
+  }
+  if (reloadExtensionDashBtn) {
+    reloadExtensionDashBtn.addEventListener("click", () => {
+      sendSwMessage({ action: "updateReloadExtension" });
+    });
+  }
 
   await loadFromDatabase();
 });

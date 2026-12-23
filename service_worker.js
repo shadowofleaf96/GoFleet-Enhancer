@@ -10,6 +10,12 @@ import {
   mapMarjaneRowsToDeliveryBoys,
   mapMarjaneRowsToNonDeliveredMap,
 } from "./supabase_db.js";
+import {
+  checkForExtensionUpdate,
+  getStoredUpdateState,
+  downloadExtensionUpdateZip,
+  acknowledgeUpdateAndReload,
+} from "./updater.js";
 
 let expeditionData = [];
 
@@ -62,7 +68,7 @@ chrome.runtime.onMessage.addListener((request, sender) => {
       const filteredData = request.data.filter(
         (item) =>
           item.colis &&
-          ["GOF", "GMK", "GFS", "GTG", "GRB"].some((prefix) =>
+          ["GOF", "GMH", "GMK", "GFS", "GTG", "GRB"].some((prefix) =>
             item.colis.startsWith(prefix)
           )
       );
@@ -325,9 +331,13 @@ async function syncLocalArchiveToSupabase({ requireAutoSync = false, force = fal
   return activeArchiveSyncPromise;
 }
 
-// Async Supabase Database Message Handlers (used by content.js & popup.js)
+// Async Supabase Database & Auto-Update Message Handlers (used by content.js, popup.js & dashboard.js)
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (!request || typeof request.action !== "string" || !request.action.startsWith("db")) {
+  if (
+    !request ||
+    typeof request.action !== "string" ||
+    (!request.action.startsWith("db") && !request.action.startsWith("update"))
+  ) {
     return false;
   }
 
@@ -361,6 +371,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           const res = await saveRidersDayToSupabase(request.dateIso, request.deliveryBoys, {
             ridersMap: request.ridersMap || null,
             requireAutoSync: request.requireAutoSync !== false,
+            city: request.city || "",
           });
           sendResponse(res);
           return;
@@ -368,8 +379,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         case "dbSaveNonDelivered": {
           const res = await saveNonDeliveredToSupabase(request.dateIso, request.ridersMap, {
             requireAutoSync: request.requireAutoSync !== false,
+            city: request.city || "",
           });
           sendResponse(res);
+          return;
+        }
+        case "dbSetCity": {
+          const curr = await getSupabaseConfig();
+          const saved = await saveSupabaseConfig({ ...curr, city: request.city });
+          sendResponse({ ok: true, config: saved });
           return;
         }
         case "dbSyncAllLocalHistory": {
@@ -408,7 +426,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         case "dbDeduplicateMarjane": {
           const res = await deduplicateMarjaneInSupabase();
           if (res?.ok) {
-            await chrome.storage.local.set({ gofleet_db_dedup_v1_done: true });
+            await chrome.storage.local.set({ gofleet_db_dedup_v7_done: true });
           }
           sendResponse(res);
           return;
@@ -419,7 +437,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             sendResponse({ ok: true, found: false });
             return;
           }
-          const arch = await fetchDayArchiveFromSupabase(dateIso);
+          const arch = await fetchDayArchiveFromSupabase(dateIso, { city: request.city || "" });
           if (!arch.found) {
             sendResponse({ ok: true, found: false });
             return;
@@ -510,8 +528,29 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
           sendResponse({ ok: true, restoredDates: Array.from(boysByDate.keys()).sort() });
           return;
         }
+        case "updateGetStatus": {
+          const state = await getStoredUpdateState();
+          const localVersion = String(chrome.runtime?.getManifest?.()?.version || "1.2").trim();
+          sendResponse({ ok: true, state: state || { ok: true, hasUpdate: false, localVersion, remoteVersion: localVersion } });
+          return;
+        }
+        case "updateCheckNow": {
+          const res = await checkForExtensionUpdate({ force: true, notify: false });
+          sendResponse(res);
+          return;
+        }
+        case "updateDownloadZip": {
+          const res = await downloadExtensionUpdateZip();
+          sendResponse(res);
+          return;
+        }
+        case "updateReloadExtension": {
+          const res = await acknowledgeUpdateAndReload();
+          sendResponse(res);
+          return;
+        }
         default:
-          sendResponse({ ok: false, message: `Action DB inconnue: ${request.action}` });
+          sendResponse({ ok: false, message: `Action inconnue: ${request.action}` });
       }
     } catch (err) {
       sendResponse({ ok: false, message: err?.message || String(err) });
@@ -667,11 +706,11 @@ async function sanitizeStorageCrossDayPollution() {
 
 async function ensureDbDeduplicatedOnce() {
   try {
-    const st = await chrome.storage.local.get({ gofleet_db_dedup_v4_done: false });
-    if (st.gofleet_db_dedup_v4_done) return { skipped: true };
+    const st = await chrome.storage.local.get({ gofleet_db_dedup_v8_done: false });
+    if (st.gofleet_db_dedup_v8_done) return { skipped: true };
     const res = await deduplicateMarjaneInSupabase();
     if (res?.ok) {
-      await chrome.storage.local.set({ gofleet_db_dedup_v4_done: true });
+      await chrome.storage.local.set({ gofleet_db_dedup_v8_done: true });
     }
     return res;
   } catch (err) {
@@ -684,6 +723,20 @@ async function initServiceWorkerStorage() {
   await sanitizeStorageCrossDayPollution();
   await ensureDbDeduplicatedOnce().catch(() => {});
   await syncLocalArchiveToSupabase({ requireAutoSync: true, force: false }).catch(() => {});
+  await checkForExtensionUpdate({ force: false, notify: true }).catch(() => {});
+}
+
+if (chrome.alarms?.create) {
+  try {
+    chrome.alarms.create("gofleet_auto_update_check", { periodInMinutes: 360 });
+  } catch (_) {}
+}
+if (chrome.alarms?.onAlarm?.addListener) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm?.name === "gofleet_auto_update_check") {
+      checkForExtensionUpdate({ force: false, notify: true }).catch(() => {});
+    }
+  });
 }
 
 chrome.runtime.onInstalled.addListener(() => {
