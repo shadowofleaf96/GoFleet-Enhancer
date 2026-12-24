@@ -272,10 +272,12 @@ async function syncLocalArchiveToSupabase({ requireAutoSync = false, force = fal
             forceOverwrite: Boolean(force),
           });
           if (rRes.ok) {
-            if (rRes.skipped && rRes.reason === "already_saved_in_db") {
+            if (rRes.skipped) {
               skippedDays++;
-              signatures[iso] = sig;
-              signaturesDirty = true;
+              if (rRes.reason === "already_saved_in_db") {
+                signatures[iso] = sig;
+                signaturesDirty = true;
+              }
             } else {
               syncedRiders += rRes.count || 0;
               syncedParcels += rRes.parcelCount || 0;

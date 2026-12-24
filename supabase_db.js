@@ -560,6 +560,24 @@ export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMa
 
   const isoDate = rawRows[0].work_date;
 
+  // Cross-city tournee collision guard: check whether any incoming tournee_key already belongs to the OTHER hub on isoDate
+  const otherCityTourneeKeys = new Set();
+  if (hasCityCol && HUB_LOCKED) {
+    try {
+      const oq = new URLSearchParams();
+      oq.set("select", "city,tournee_key,tournee_id");
+      oq.append("city", `neq.${resolvedCity}`);
+      oq.append("work_date", `eq.${isoDate}`);
+      const oRes = await supabaseRequest(cfg, `${SUPABASE_TABLE}?${oq.toString()}`, { method: "GET" });
+      if (Array.isArray(oRes)) {
+        for (const oRow of oRes) {
+          const otk = normalizeTourneeKey(oRow.tournee_key || oRow.tournee_id);
+          if (otk !== "NONE") otherCityTourneeKeys.add(otk);
+        }
+      }
+    } catch (_) {}
+  }
+
   // Multi-user duplicate & overwrite protection: fetch existing DB state for isoDate (+ city) before writing
   let existingDbRows = [];
   if (!forceOverwrite) {
@@ -590,8 +608,13 @@ export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMa
   const summaryOnlyRows = [];
   let parcelCount = 0;
   let skippedAlreadySaved = 0;
+  let skippedForeignTournee = 0;
 
   for (const r of rawRows) {
+    if (r.tournee_key !== "NONE" && otherCityTourneeKeys.has(r.tournee_key)) {
+      skippedForeignTournee++;
+      continue;
+    }
     const clean = { ...r };
     const preserve = Boolean(clean._summaryOnlyPreserveDetails);
     delete clean._summaryOnlyPreserveDetails;
@@ -658,7 +681,8 @@ export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMa
       parcelCount: 0,
       skipped: true,
       skippedAlreadySaved,
-      reason: "already_saved_in_db",
+      skippedForeignTournee,
+      reason: skippedForeignTournee > 0 ? "tournee_belongs_to_other_city" : "already_saved_in_db",
       workDate: isoDate,
     };
   }

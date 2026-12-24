@@ -2148,20 +2148,62 @@ function detectCityFromPageDom(root = document) {
 
     // 2. Check hub/agency header labels (avoid matching full body text where "Hors Casa" might appear)
     const headerNodes = root.querySelectorAll(
-      ".subheader, .page-title, .card-header, .tournee-dist-city, .breadcrumb, .topbar, header, nav, .dropdown-menu, h1, h2, h3"
+      ".user-top-btn, .user-top-btn .ml-2, #kt_header, .subheader, .page-title, .card-header, .tournee-dist-city, .breadcrumb, .topbar, header, nav, .dropdown-menu, [class*='station' i], [class*='agence' i], h1, h2, h3"
     );
     let hubTxt = "";
     for (const el of headerNodes) {
       hubTxt += " " + (el.textContent || "");
     }
     const cleanHub = hubTxt.replace(/\s+/g, " ").toLowerCase();
-    const hasMh = /\bmohammedia\b|\bgrand\s+mohammedia\b|\bstation\s+gmh\b|\bagence\s+gmh\b/i.test(cleanHub);
-    const hasCasa = /\bcasablanca\b|\bhub\s+casa\b|\bagence\s+casa\b|\bstation\s+gof\b|\bagence\s+gof\b/i.test(cleanHub) && !/\bhors[\s-]*casa\b/i.test(cleanHub);
+    const hasMh = /\bmohammedia\b|\bgrand\s+mohammedia\b|\b(?:station|agence|hub)?\s*gmh\b/i.test(cleanHub);
+    const hasCasa = /\bcasablanca\b|\bhub\s+casa\b|\bagence\s+casa\b|\b(?:station|agence|hub)?\s*gof\b/i.test(cleanHub) && !/\bhors[\s-]*casa\b/i.test(cleanHub);
     if (hasCasa && !hasMh) return "casablanca";
     if (hasMh && !hasCasa) return "mohammedia";
     if (gofN > gmhN && gofN > 0) return "casablanca";
     if (gmhN > gofN && gmhN > 0) return "mohammedia";
   } catch (_) {}
+  return "";
+}
+
+const verifiedHubByTourneeKey = new Map();
+async function verifyCaissierHubForTournees(deliveryBoys = []) {
+  const domCity = detectCityFromPageDom(document);
+  if (domCity) return domCity;
+
+  const list = Array.isArray(deliveryBoys) ? deliveryBoys : [];
+  const candidates = list
+    .map((b) => (b?.tourneeId && b.tourneeId !== "N/A" ? String(b.tourneeId).trim() : ""))
+    .filter((id) => /^\d+$/.test(id));
+  if (candidates.length === 0) return "";
+
+  for (const tid of candidates) {
+    if (verifiedHubByTourneeKey.has(tid)) {
+      return verifiedHubByTourneeKey.get(tid);
+    }
+  }
+
+  for (const tid of candidates.slice(0, 2)) {
+    try {
+      const url = `https://tms.marjanemall.ma/Caissier/Caissier/TraitementLivreurExcute?TourneeId=${encodeURIComponent(tid)}`;
+      const resp = await fetch(url, { credentials: "include" });
+      if (!resp || !resp.ok) continue;
+      if ((resp.url || "").toLowerCase().includes("/account/login")) continue;
+      const html = await resp.text();
+      if (!html || typeof html !== "string") continue;
+      if (/input[^>]+type=["']password["']/i.test(html)) continue;
+      const gmhN = (html.match(/\bGMH[0-9A-Z]{5,}\b/gi) || []).length;
+      const gofN = (html.match(/\bGOF[0-9A-Z]{5,}\b/gi) || []).length;
+      let detected = "";
+      if (gmhN > 0 && gofN === 0) detected = "mohammedia";
+      else if (gofN > 0 && gmhN === 0) detected = "casablanca";
+      else if (gmhN > gofN) detected = "mohammedia";
+      else if (gofN > gmhN) detected = "casablanca";
+      if (detected) {
+        candidates.forEach((cTid) => verifiedHubByTourneeKey.set(cTid, detected));
+        return detected;
+      }
+    } catch (_) {}
+  }
   return "";
 }
 
@@ -2182,9 +2224,18 @@ function persistDetectedCityIfUnambiguous(city) {
 function syncCaissierDayToDb(dateIso, deliveryBoys, ridersMap = null) {
   if (!dateIso || !Array.isArray(deliveryBoys) || deliveryBoys.length === 0) return;
   const hasNd = ridersMap && typeof ridersMap === "object" && Object.keys(ridersMap).length > 0;
+  let cachedTourneeHub = "";
+  for (const b of deliveryBoys) {
+    const tid = b?.tourneeId && b.tourneeId !== "N/A" ? String(b.tourneeId).trim() : "";
+    if (tid && verifiedHubByTourneeKey.has(tid)) {
+      cachedTourneeHub = verifiedHubByTourneeKey.get(tid);
+      break;
+    }
+  }
   const detectedForeignCity =
     detectCityFromParcelsList(ridersMap, "") ||
     detectCityFromPageDom(document) ||
+    cachedTourneeHub ||
     "";
   if (detectedForeignCity && detectedForeignCity !== LOCKED_HUB_CFG.city) {
     console.warn(
@@ -2355,7 +2406,14 @@ function handleCaissierPage() {
     if (rawDeliveryBoys.length > 0) {
       chrome.storage.local.get(
         { caissier_history: {}, gofleet_non_delivered_history: {}, gofleet_non_delivered_by_rider: {} },
-        (res) => {
+        async (res) => {
+          const verifiedHub = await verifyCaissierHubForTournees(rawDeliveryBoys);
+          if (verifiedHub && verifiedHub !== LOCKED_HUB_CFG.city) {
+            console.warn(
+              `[GoFleet ${LOCKED_HUB_CFG.label}] Tournées ${verifiedHub} détectées sur Caissier — sauvegarde locale & Supabase bloquée.`
+            );
+            return;
+          }
           const history = res.caissier_history || {};
 
           // Cross-day guard: if live DOM tourneeIds ALREADY belong strictly to another date (e.g. during slow AJAX page refresh between 11/12 & 12/12), skip overwriting dateFilter!
@@ -2628,6 +2686,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
               message: `Aucune donnée trouvée pour le ${currentDate}.`,
             });
           }
+          return;
+        }
+
+        const verifiedLiveHub = await verifyCaissierHubForTournees(deliveryBoys);
+        if (verifiedLiveHub && verifiedLiveHub !== LOCKED_HUB_CFG.city) {
+          sendResponse({
+            status: "error",
+            message: `Ces tournées appartiennent à ${verifiedLiveHub.toUpperCase()}, pas à ${LOCKED_HUB_CFG.label}. Utilisez l'extension correspondante.`,
+          });
           return;
         }
 
