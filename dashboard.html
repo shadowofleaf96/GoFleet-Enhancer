@@ -1,0 +1,914 @@
+<!DOCTYPE html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>GoFleet • Suivi Multi-Jours (Table marjane)</title>
+    <style>
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      }
+
+      body {
+        background: #f1f5f9;
+        color: #0f172a;
+        min-height: 100vh;
+        padding: 20px;
+      }
+
+      .page-wrap {
+        max-width: 1420px;
+        margin: 0 auto;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+
+      .topbar {
+        background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
+        color: #ffffff;
+        border-radius: 16px;
+        padding: 18px 24px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 14px;
+        box-shadow: 0 10px 25px rgba(15, 23, 42, 0.16);
+      }
+
+      .topbar-title {
+        font-size: 19px;
+        font-weight: 700;
+        letter-spacing: 0.2px;
+      }
+
+      .topbar-sub {
+        font-size: 12.5px;
+        color: #94a3b8;
+        margin-top: 3px;
+      }
+
+      .topbar-actions {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      .btn {
+        border: none;
+        border-radius: 9px;
+        padding: 9px 14px;
+        font-size: 12.5px;
+        font-weight: 600;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        transition: all 0.15s ease;
+      }
+      .btn:hover { opacity: 0.92; transform: translateY(-1px); }
+      .btn:disabled { opacity: 0.6; cursor: not-allowed; transform: none; }
+      .btn-primary { background: #2563eb; color: #ffffff; }
+      .btn-teal { background: #0d9488; color: #ffffff; }
+      .btn-slate { background: #334155; color: #f8fafc; }
+      .btn-light { background: #ffffff; color: #0f172a; border: 1px solid #cbd5e1; }
+      .btn-preset {
+        background: #f8fafc;
+        color: #334155;
+        border: 1px solid #cbd5e1;
+        padding: 6px 11px;
+        font-size: 12px;
+      }
+      .btn-preset.active {
+        background: #0f172a;
+        color: #ffffff;
+        border-color: #0f172a;
+      }
+
+      .card {
+        background: #ffffff;
+        border-radius: 14px;
+        border: 1px solid #e2e8f0;
+        box-shadow: 0 4px 12px rgba(15, 23, 42, 0.04);
+      }
+
+      .filter-bar {
+        padding: 16px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .preset-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      .preset-group {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
+
+      .filter-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+        gap: 10px;
+        align-items: end;
+      }
+
+      .field label {
+        display: block;
+        font-size: 11px;
+        font-weight: 700;
+        color: #475569;
+        margin-bottom: 4px;
+        text-transform: uppercase;
+        letter-spacing: 0.3px;
+      }
+
+      .field input,
+      .field select {
+        width: 100%;
+        padding: 8px 10px;
+        border-radius: 8px;
+        border: 1px solid #cbd5e1;
+        background: #f8fafc;
+        color: #0f172a;
+        font-size: 13px;
+        outline: none;
+      }
+      .field input:focus,
+      .field select:focus {
+        border-color: #2563eb;
+        background: #ffffff;
+      }
+
+      .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+        gap: 12px;
+      }
+
+      .kpi-card {
+        background: #ffffff;
+        border-radius: 14px;
+        border: 1px solid #e2e8f0;
+        padding: 14px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
+      }
+
+      .kpi-label {
+        font-size: 11px;
+        font-weight: 700;
+        color: #64748b;
+        text-transform: uppercase;
+      }
+
+      .kpi-val {
+        font-size: 24px;
+        font-weight: 800;
+        color: #0f172a;
+      }
+
+      .kpi-sub {
+        font-size: 11.5px;
+        color: #64748b;
+      }
+
+      .view-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+      }
+
+      .tab-group {
+        display: inline-flex;
+        background: #e2e8f0;
+        padding: 4px;
+        border-radius: 10px;
+        gap: 4px;
+      }
+
+      .tab-btn {
+        border: none;
+        background: transparent;
+        color: #475569;
+        padding: 7px 14px;
+        border-radius: 8px;
+        font-size: 12.5px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .tab-btn.active {
+        background: #ffffff;
+        color: #0f172a;
+        box-shadow: 0 2px 5px rgba(15, 23, 42, 0.08);
+      }
+
+      .rider-card {
+        background: #ffffff;
+        border-radius: 14px;
+        border: 1px solid #e2e8f0;
+        overflow: hidden;
+        margin-bottom: 12px;
+        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.03);
+      }
+
+      .rider-header {
+        padding: 14px 18px;
+        display: grid;
+        grid-template-columns: minmax(220px, 1.3fr) minmax(180px, 1.2fr) auto auto;
+        gap: 14px;
+        align-items: center;
+        cursor: pointer;
+        user-select: none;
+      }
+      .rider-header:hover {
+        background: #f8fafc;
+      }
+
+      .rider-title {
+        font-size: 15px;
+        font-weight: 700;
+        color: #0f172a;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .rider-meta {
+        font-size: 12px;
+        color: #64748b;
+        margin-top: 3px;
+      }
+
+      .progress-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .progress-bar {
+        height: 10px;
+        border-radius: 999px;
+        background: #e2e8f0;
+        overflow: hidden;
+        display: flex;
+      }
+
+      .bar-deliv { background: #10b981; height: 100%; }
+      .bar-aj { background: #f59e0b; height: 100%; }
+      .bar-an { background: #ef4444; height: 100%; }
+
+      .progress-legend {
+        display: flex;
+        gap: 10px;
+        font-size: 11px;
+        color: #475569;
+        flex-wrap: wrap;
+      }
+
+      .pill-row {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+      }
+
+      .pill {
+        padding: 4px 9px;
+        border-radius: 8px;
+        font-size: 11.5px;
+        font-weight: 700;
+        white-space: nowrap;
+      }
+      .pill-green { background: #ecfdf5; color: #047857; }
+      .pill-amber { background: #fffbeb; color: #b45309; }
+      .pill-rose { background: #fff1f2; color: #be123c; }
+      .pill-slate { background: #f1f5f9; color: #334155; }
+
+      .rate-badge {
+        min-width: 72px;
+        text-align: center;
+        padding: 7px 11px;
+        border-radius: 10px;
+        font-size: 14px;
+        font-weight: 800;
+      }
+
+      .rider-body {
+        display: none;
+        border-top: 1px solid #e2e8f0;
+        padding: 16px 18px;
+        background: #f8fafc;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .rider-card.open .rider-body {
+        display: flex;
+      }
+
+      .split-grid {
+        display: grid;
+        grid-template-columns: minmax(240px, 0.8fr) minmax(320px, 1.5fr);
+        gap: 14px;
+      }
+
+      .subpanel {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 12px 14px;
+      }
+
+      .subpanel h4 {
+        font-size: 12.5px;
+        font-weight: 700;
+        margin-bottom: 9px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+      th, td {
+        padding: 7px 9px;
+        text-align: left;
+        border-bottom: 1px solid #e2e8f0;
+      }
+      th {
+        background: #f1f5f9;
+        color: #334155;
+        font-size: 11px;
+        font-weight: 700;
+        text-transform: uppercase;
+      }
+      td.num, th.num { text-align: center; }
+
+      .notice-banner {
+        padding: 16px 20px;
+        border-radius: 12px;
+        font-size: 13.5px;
+        font-weight: 600;
+      }
+
+      /* Extensive Analytics Styles */
+      .insights-bar {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+        gap: 10px;
+      }
+
+      .insight-chip {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-left: 4px solid #2563eb;
+        border-radius: 10px;
+        padding: 10px 13px;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.03);
+      }
+
+      .insight-title {
+        font-size: 10.5px;
+        font-weight: 700;
+        text-transform: uppercase;
+        color: #64748b;
+        letter-spacing: 0.3px;
+      }
+
+      .insight-value {
+        font-size: 13px;
+        font-weight: 700;
+        color: #0f172a;
+      }
+
+      .analytics-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+        gap: 14px;
+      }
+
+      .analytics-panel {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 14px;
+        padding: 16px 18px;
+        box-shadow: 0 3px 10px rgba(15, 23, 42, 0.04);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .panel-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .panel-title {
+        font-size: 13.5px;
+        font-weight: 800;
+        color: #0f172a;
+      }
+
+      .panel-sub {
+        font-size: 11.5px;
+        color: #64748b;
+      }
+
+      .chart-box {
+        width: 100%;
+        overflow-x: auto;
+      }
+
+      .hbar-row {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin-bottom: 10px;
+      }
+
+      .hbar-meta {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        font-size: 12px;
+        gap: 8px;
+      }
+
+      .hbar-track {
+        height: 11px;
+        background: #f1f5f9;
+        border-radius: 999px;
+        overflow: hidden;
+        position: relative;
+      }
+
+      .hbar-fill {
+        height: 100%;
+        border-radius: 999px;
+        transition: width 0.25s ease;
+      }
+
+      .sla-marker {
+        position: absolute;
+        left: 80%;
+        top: 0;
+        bottom: 0;
+        width: 2px;
+        background: #0f172a;
+        opacity: 0.45;
+      }
+
+      .donut-wrap {
+        display: flex;
+        align-items: center;
+        gap: 18px;
+        flex-wrap: wrap;
+        justify-content: center;
+      }
+
+      .donut-legend {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        flex: 1;
+        min-width: 170px;
+      }
+
+      .legend-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        font-size: 12px;
+        padding: 5px 8px;
+        border-radius: 8px;
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+      }
+
+      .dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 3px;
+        display: inline-block;
+        margin-right: 6px;
+      }
+
+      .subtoolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 10px;
+        padding: 12px 16px;
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+        margin-bottom: 12px;
+      }
+
+      .badge-btn {
+        border: 1px solid #cbd5e1;
+        background: #f8fafc;
+        color: #334155;
+        padding: 5px 11px;
+        border-radius: 8px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .badge-btn.active {
+        background: #0f172a;
+        color: #ffffff;
+        border-color: #0f172a;
+      }
+
+      .heatmap-cell {
+        text-align: center;
+        font-weight: 700;
+        font-size: 11px;
+        border-radius: 6px;
+        padding: 5px 6px;
+      }
+
+      /* Gemini AI Studio Card */
+      .ai-studio-card {
+        background: linear-gradient(135deg, #ffffff 0%, #f5f3ff 100%);
+        border: 1px solid #c7d2fe;
+        border-radius: 14px;
+        padding: 16px 18px;
+        box-shadow: 0 4px 14px rgba(79, 70, 229, 0.08);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .ai-controls-row {
+        display: flex;
+        gap: 8px;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+
+      .ai-question-input {
+        flex: 1;
+        min-width: 240px;
+        padding: 9px 12px;
+        border-radius: 9px;
+        border: 1px solid #c7d2fe;
+        background: #ffffff;
+        color: #0f172a;
+        font-size: 12.5px;
+        outline: none;
+      }
+      .ai-question-input:focus {
+        border-color: #4f46e5;
+      }
+
+      .btn-indigo {
+        background: linear-gradient(135deg, #4f46e5, #6366f1);
+        color: #ffffff;
+      }
+
+      .ai-report-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(310px, 1fr));
+        gap: 12px;
+      }
+
+      .ai-subcard {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 11px;
+        padding: 13px 15px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        font-size: 12.5px;
+        line-height: 1.5;
+        color: #1e293b;
+      }
+
+      .ai-subcard h4 {
+        font-size: 12.5px;
+        font-weight: 800;
+        color: #312e81;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      /* Visual Schema Components (minimal text, high clarity) */
+      .schema-kpi-strip {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+        gap: 8px;
+      }
+
+      .schema-kpi-chip {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 9px 11px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .schema-kpi-chip .lbl {
+        font-size: 10px;
+        font-weight: 700;
+        text-transform: uppercase;
+        color: #64748b;
+      }
+
+      .schema-kpi-chip .val {
+        font-size: 17px;
+        font-weight: 800;
+        color: #0f172a;
+      }
+
+      .schema-flow-wrap {
+        background: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+        padding: 12px 14px;
+        overflow-x: auto;
+      }
+
+      .schema-flow-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .schema-node {
+        min-width: 120px;
+        padding: 8px 11px;
+        border-radius: 9px;
+        border: 1px solid #cbd5e1;
+        background: #f8fafc;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+
+      .schema-node.ok { background: #ecfdf5; border-color: #a7f3d0; }
+      .schema-node.warn { background: #fffbeb; border-color: #fde68a; }
+      .schema-node.danger { background: #fff1f2; border-color: #fecdd3; }
+      .schema-node.info { background: #eff6ff; border-color: #bfdbfe; }
+
+      .schema-arrow {
+        font-size: 14px;
+        font-weight: 800;
+        color: #4f46e5;
+      }
+
+      .action-chip {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 11px;
+        border-radius: 9px;
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        font-size: 12px;
+      }
+
+      details.ai-details-collapse {
+        background: #ffffff;
+        border: 1px dashed #cbd5e1;
+        border-radius: 10px;
+        padding: 8px 12px;
+        margin-top: 8px;
+        font-size: 12px;
+        color: #334155;
+      }
+
+      details.ai-details-collapse summary {
+        cursor: pointer;
+        font-weight: 700;
+        color: #4338ca;
+        user-select: none;
+      }
+
+      @media (max-width: 980px) {
+        .analytics-grid {
+          grid-template-columns: 1fr;
+        }
+      }
+
+      @media (max-width: 900px) {
+        .rider-header {
+          grid-template-columns: 1fr;
+        }
+        .split-grid {
+          grid-template-columns: 1fr;
+        }
+        .pill-row {
+          justify-content: flex-start;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="page-wrap">
+      <div class="topbar">
+        <div>
+          <div class="topbar-title">📦 GOFLEET • SUIVI MULTI-JOURS DES LIVREURS (SUPABASE : <span style="color:#34d399;">marjane</span>) <span id="hubBadgeTop" style="margin-left:8px;padding:3px 10px;border-radius:999px;font-size:11px;font-weight:700;background:rgba(56,189,248,0.18);color:#7dd3fc;border:1px solid rgba(56,189,248,0.35);vertical-align:middle;">GMH · Mohammedia</span></div>
+          <div class="topbar-sub" id="dbConnSubtitle">Chargement des données archivées...</div>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" class="btn btn-indigo" id="analyzeAiTopBtn">🤖 Analyse IA Gemini</button>
+          <button type="button" class="btn btn-light" id="refreshBtn">🔄 Actualiser</button>
+          <button type="button" class="btn btn-light" id="enrichParcelsBtn">👤 Infos Colis GoFleet</button>
+          <button type="button" class="btn btn-light" id="dedupeDbBtn">🧹 Nettoyer doublons DB</button>
+          <button type="button" class="btn btn-light" id="checkUpdateDashBtn">🚀 MàJ</button>
+          <button type="button" class="btn btn-primary" id="exportRidersExcelBtn">📊 Excel Livreurs</button>
+          <button type="button" class="btn btn-teal" id="exportNonDeliveredExcelBtn">📦 Excel Non Livrés</button>
+          <button type="button" class="btn btn-slate" id="restoreLocalBtn">💾 Charger en local</button>
+        </div>
+      </div>
+
+      <div id="updateBanner" style="display:none;background:linear-gradient(135deg,#eef2ff,#e0e7ff);border:1px solid #818cf8;border-radius:12px;padding:10px 14px;margin-bottom:14px;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+        <div>
+          <div style="font-size:13px;font-weight:800;color:#1e1b4b;" id="updateBannerTitle">🚀 Nouvelle mise à jour GoFleet Enhancer disponible</div>
+          <div style="font-size:12px;color:#4338ca;margin-top:2px;" id="updateBannerDetail"></div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-indigo" id="downloadUpdateDashBtn">⬇️ Télécharger MàJ (.zip)</button>
+          <button type="button" class="btn btn-teal" id="reloadExtensionDashBtn">🔄 Recharger l'extension</button>
+        </div>
+      </div>
+
+      <div class="card filter-bar">
+        <div class="preset-row">
+          <div class="preset-group">
+            <span style="font-size:12px;font-weight:700;color:#475569;margin-right:4px;">Période rapide :</span>
+            <button type="button" class="btn btn-preset" data-days="TODAY">Aujourd'hui</button>
+            <button type="button" class="btn btn-preset" data-days="YESTERDAY">Hier</button>
+            <button type="button" class="btn btn-preset" data-days="7">7 jours</button>
+            <button type="button" class="btn btn-preset active" data-days="14">14 jours</button>
+            <button type="button" class="btn btn-preset" data-days="30">30 jours</button>
+            <button type="button" class="btn btn-preset" data-days="ALL">Tout afficher</button>
+          </div>
+          <div style="font-size:12px;color:#64748b;" id="queryCountLabel"></div>
+        </div>
+
+        <div class="filter-grid">
+          <div class="field">
+            <label for="citySelect">Ville / Hub</label>
+            <select id="citySelect">
+              <option value="mohammedia">Mohammedia (GMH)</option>
+              <option value="casablanca">Casablanca (GOF)</option>
+              <option value="ALL">Toutes les villes</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="singleDate">Jour unique</label>
+            <input type="date" id="singleDate" />
+          </div>
+          <div class="field">
+            <label for="dateFrom">Du</label>
+            <input type="date" id="dateFrom" />
+          </div>
+          <div class="field">
+            <label for="dateTo">Au</label>
+            <input type="date" id="dateTo" />
+          </div>
+          <div class="field">
+            <label for="riderInput">Livreur</label>
+            <input type="text" id="riderInput" list="riderSuggestions" placeholder="Tous les livreurs..." />
+            <datalist id="riderSuggestions"></datalist>
+          </div>
+          <div class="field">
+            <label for="tourneeInput">N° Tournée</label>
+            <input type="text" id="tourneeInput" placeholder="Ex: 67624" />
+          </div>
+          <div class="field">
+            <label for="parcelInput">Code Colis / Motif (EDL)</label>
+            <input type="text" id="parcelInput" placeholder="Ex: GMH / GOF... ou EDL 5" />
+          </div>
+          <div class="field">
+            <label for="sortSelect">Trier par</label>
+            <select id="sortSelect">
+              <option value="rateAsc">Taux croissant (&lt;80% en haut)</option>
+              <option value="rateDesc">Taux décroissant</option>
+              <option value="volumeDesc">Volume de colis</option>
+              <option value="nameAsc">Nom du livreur (A-Z)</option>
+            </select>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="btn btn-primary" id="applyFiltersBtn" style="flex:1;justify-content:center;">🔍 Filtrer</button>
+            <button type="button" class="btn btn-light" id="clearFiltersBtn">Effacer</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="statusNotice" style="display:none;" class="notice-banner"></div>
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">📅 Jours &amp; Tournées</div>
+          <div class="kpi-val" id="kpiDays">0</div>
+          <div class="kpi-sub" id="kpiRidersCount">0 livreur(s)</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">📦 Total Colis Assignés</div>
+          <div class="kpi-val" id="kpiTotal">0</div>
+          <div class="kpi-sub">Volume cumulé sur la période</div>
+        </div>
+        <div class="kpi-card" style="border-color:#a7f3d0;background:#f0fdf4;">
+          <div class="kpi-label" style="color:#065f46;">✅ Colis Livrés</div>
+          <div class="kpi-val" id="kpiDelivered" style="color:#059669;">0</div>
+          <div class="kpi-sub" id="kpiRetours">Retours récupérés : 0</div>
+        </div>
+        <div class="kpi-card" style="border-color:#fecdd3;background:#fff1f2;">
+          <div class="kpi-label" style="color:#9f1239;">❌ Non Livrés (Aj. / Ann.)</div>
+          <div class="kpi-val" id="kpiNonDelivered" style="color:#e11d48;">0</div>
+          <div class="kpi-sub" id="kpiAjAnnSplit">0 ajournés • 0 annulés</div>
+        </div>
+        <div class="kpi-card" style="border-color:#93c5fd;background:#eff6ff;">
+          <div class="kpi-label" style="color:#1e40af;">🎯 Taux de Livraison Global</div>
+          <div class="kpi-val" id="kpiRate" style="color:#2563eb;">0.0%</div>
+          <div class="kpi-sub" id="kpiSlaNote">Cible Black Friday : ≥ 80%</div>
+        </div>
+        <div class="kpi-card" style="border-color:#cbd5e1;background:#f8fafc;">
+          <div class="kpi-label" style="color:#334155;">🛡️ Taux Corrigé (Hors Refus)</div>
+          <div class="kpi-val" id="kpiCorrectedRate" style="color:#0f172a;">0.0%</div>
+          <div class="kpi-sub" id="kpiDailyAvg">Moy. 0 colis / jour</div>
+        </div>
+      </div>
+
+      <div class="insights-bar" id="insightsBar"></div>
+
+      <div class="ai-studio-card" id="aiStudioPanel">
+        <div class="panel-header">
+          <div>
+            <div class="panel-title" style="color:#312e81;">🤖 ANALYSE VISUELLE IA GEMINI 2.5 (SCHÉMAS &amp; FLUX)</div>
+            <div class="panel-sub">Génération automatique sur vos données + Q&amp;R visuelle interactive</div>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span id="aiKeyBadge" class="pill pill-slate">Vérification clé...</span>
+            <button type="button" class="btn btn-light" id="copyAiReportBtn" style="display:none;padding:6px 10px;font-size:11.5px;">📋 Copier</button>
+          </div>
+        </div>
+        <div class="ai-controls-row">
+          <button type="button" class="btn btn-indigo" id="runAiDashboardBtn">✨ Actualiser Schémas IA</button>
+          <input type="text" class="ai-question-input" id="aiQuestionInput" placeholder="Posez une question (ex: Pourquoi <80% ? Qui a le plus d'EDL 5 ?) → Schéma visuel..." />
+          <button type="button" class="btn btn-primary" id="askAiDashboardBtn">💬 Analyser en Schéma</button>
+        </div>
+        <div id="aiReportContainer" style="display:none;"></div>
+      </div>
+
+      <div class="analytics-grid" id="analyticsChartsOverview"></div>
+
+      <div class="view-toolbar">
+        <div class="tab-group">
+          <button type="button" class="tab-btn active" id="tabByRider">👥 Par Livreur (Multi-Jours)</button>
+          <button type="button" class="tab-btn" id="tabAnalytics">📈 Analytics &amp; Matrice</button>
+          <button type="button" class="tab-btn" id="tabByParcel">📦 Par Colis (Non Livrés)</button>
+          <button type="button" class="tab-btn" id="tabByStatus">🏷️ Par Statut &amp; EDL</button>
+          <button type="button" class="tab-btn" id="tabByDate">📅 Vue Chronologique</button>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;" id="riderExpandControls">
+          <button type="button" class="btn btn-light" id="expandAllBtn" style="padding:6px 12px;font-size:12px;">Tout déplier</button>
+          <button type="button" class="btn btn-light" id="collapseAllBtn" style="padding:6px 12px;font-size:12px;">Tout replier</button>
+        </div>
+      </div>
+
+      <div id="contentContainer"></div>
+    </div>
+
+    <script src="hub_config.js"></script>
+    <script src="xlsx-populate.min.js"></script>
+    <script src="dashboard.js"></script>
+  </body>
+</html>
