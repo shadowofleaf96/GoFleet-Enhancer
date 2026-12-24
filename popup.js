@@ -811,8 +811,13 @@ async function generateExcel() {
       });
     };
 
-    updateSheet("ECHEC CASA", processData("001"));
-    updateSheet("RTC CASA", processData("002"));
+    const findSheetByKeyword = (kw, fallbackName) => {
+      const sheets = typeof workbook.sheets === "function" ? workbook.sheets() : [];
+      const found = sheets.find((s) => String(s?.name?.() || "").toLowerCase().includes(kw));
+      return found ? found.name() : fallbackName;
+    };
+    updateSheet(findSheetByKeyword("echec", "ECHEC CASA"), processData("001"));
+    updateSheet(findSheetByKeyword("rtc", "RTC CASA"), processData("002"));
 
     const blob = await workbook.outputAsync("blob");
     const url = URL.createObjectURL(blob);
@@ -975,7 +980,7 @@ async function sendTabMessageWithFallback(tabId, message, tabUrl = "") {
     try {
       await chrome.scripting.executeScript({
         target: { tabId },
-        files: ["xlsx-populate.min.js", "xlsx.full.min.js", "content.js"],
+        files: ["hub_config.js", "xlsx-populate.min.js", "xlsx.full.min.js", "content.js"],
       });
 
       // Attente courte pour initialiser les listeners
@@ -2726,6 +2731,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
+  const HUB_CFG = (typeof self !== "undefined" && self.GOFLEET_HUB_CONFIG) || {
+    city: "mohammedia",
+    prefix: "GMH",
+    label: "Mohammedia (GMH)",
+    shortBadge: "GMH · Mohammedia",
+  };
+  const LOCKED_CITY = HUB_CFG.city === "casablanca" ? "casablanca" : "mohammedia";
+  const popupHubBadge = document.getElementById("popupHubBadge");
+  if (popupHubBadge) {
+    popupHubBadge.textContent = HUB_CFG.shortBadge || HUB_CFG.label;
+    popupHubBadge.style.background = LOCKED_CITY === "casablanca" ? "rgba(16, 185, 129, 0.2)" : "rgba(56, 189, 248, 0.2)";
+    popupHubBadge.style.borderColor = LOCKED_CITY === "casablanca" ? "rgba(52, 211, 153, 0.45)" : "rgba(56, 189, 248, 0.4)";
+    popupHubBadge.style.color = LOCKED_CITY === "casablanca" ? "#6ee7b7" : "#7dd3fc";
+  }
+
   // --- Supabase Cloud Database Config & Lookup Module ---
   const dbStatusBadge = document.getElementById("dbStatusBadge");
   const dbBoxTitle = document.getElementById("dbBoxTitle");
@@ -2815,8 +2835,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (supabaseUrlInput && !envModeActive) supabaseUrlInput.value = resp.config.url || "";
       if (supabaseKeyInput && !envModeActive) supabaseKeyInput.value = resp.config.key || "";
       if (supabaseAutoSyncCheckbox) supabaseAutoSyncCheckbox.checked = resp.config.autoSync !== false;
-      const activeCity = resp.config.city || "mohammedia";
-      if (dbCitySelect) dbCitySelect.value = activeCity;
+      const activeCity = LOCKED_CITY;
+      if (dbCitySelect) {
+        dbCitySelect.innerHTML = `<option value="${escHtml(LOCKED_CITY)}">${escHtml(HUB_CFG.label)}</option>`;
+        dbCitySelect.value = activeCity;
+        dbCitySelect.disabled = true;
+        dbCitySelect.title = `Cette extension est dédiée à ${HUB_CFG.label}`;
+      }
       if (dbBoxTitle) {
         const cityLbl = activeCity === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)";
         dbBoxTitle.innerHTML = `<i class="fa-solid fa-database" style="color: #10b981;"></i> Base Cloud (marjane • ${cityLbl})`;
@@ -2869,7 +2894,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       saveDbConfigBtn.disabled = true;
       saveDbConfigBtn.textContent = "Test...";
       try {
-        const selectedCity = dbCitySelect?.value || "mohammedia";
+        const selectedCity = LOCKED_CITY;
         const payloadCfg = envModeActive
           ? { autoSync: supabaseAutoSyncCheckbox ? supabaseAutoSyncCheckbox.checked : true, city: selectedCity }
           : {
@@ -2942,27 +2967,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   if (dbCitySelect) {
-    dbCitySelect.addEventListener("change", async () => {
-      const c = dbCitySelect.value || "mohammedia";
-      await sendSwDbMessage({ action: "dbSetCity", city: c });
-      if (dbBoxTitle) {
-        const cityLbl = c === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)";
-        dbBoxTitle.innerHTML = `<i class="fa-solid fa-database" style="color: #10b981;"></i> Base Cloud (marjane • ${cityLbl})`;
-      }
-    });
-  }
-
-  // Keep popup city selector synced if content.js auto-detects Casablanca (GOF) or Mohammedia (GMH)
-  if (typeof chrome !== "undefined" && chrome.storage?.onChanged?.addListener) {
-    chrome.storage.onChanged.addListener((changes, area) => {
-      if (area !== "local" || !changes?.gofleet_city) return;
-      const nextCity = changes.gofleet_city.newValue === "casablanca" ? "casablanca" : "mohammedia";
-      if (dbCitySelect) dbCitySelect.value = nextCity;
-      if (dbBoxTitle) {
-        const cityLbl = nextCity === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)";
-        dbBoxTitle.innerHTML = `<i class="fa-solid fa-database" style="color: #10b981;"></i> Base Cloud (marjane • ${cityLbl})`;
-      }
-    });
+    dbCitySelect.innerHTML = `<option value="${escHtml(LOCKED_CITY)}">${escHtml(HUB_CFG.label)}</option>`;
+    dbCitySelect.value = LOCKED_CITY;
+    dbCitySelect.disabled = true;
   }
 
   if (openDbDashboardBtn) {
@@ -3087,7 +3094,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     dbSearchBtn.textContent = "⏳ Recherche...";
     try {
       const filters = {
-        city: dbCitySelect?.value || "",
+        city: LOCKED_CITY,
         dateFrom: dbDateFromInput?.value || "",
         dateTo: dbDateToInput?.value || "",
         riderQuery: dbRiderQueryInput?.value || "",

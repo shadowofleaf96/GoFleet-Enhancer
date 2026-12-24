@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 env.json
+**/env.json
 env.config.js
 
 # OS & Node

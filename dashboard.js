@@ -61,6 +61,25 @@ function sendSwMessage(payload) {
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
+  const HUB_CFG = (typeof self !== "undefined" && self.GOFLEET_HUB_CONFIG) || {
+    city: "mohammedia",
+    prefix: "GMH",
+    label: "Mohammedia (GMH)",
+    shortBadge: "GMH · Mohammedia",
+  };
+  const LOCKED_HUB_CITY = HUB_CFG.city === "casablanca" ? "casablanca" : "mohammedia";
+  const LOCKED_HUB_PREFIX = HUB_CFG.prefix === "GOF" ? "GOF" : "GMH";
+  const hubBadgeTop = document.getElementById("hubBadgeTop");
+  if (hubBadgeTop) {
+    hubBadgeTop.textContent = HUB_CFG.shortBadge || HUB_CFG.label;
+    if (LOCKED_HUB_CITY === "casablanca") {
+      hubBadgeTop.style.background = "rgba(16, 185, 129, 0.2)";
+      hubBadgeTop.style.color = "#6ee7b7";
+      hubBadgeTop.style.borderColor = "rgba(52, 211, 153, 0.45)";
+    }
+  }
+  document.title = `GoFleet Enhancer — ${HUB_CFG.label} • Dashboard`;
+
   const dbConnSubtitle = document.getElementById("dbConnSubtitle");
   const queryCountLabel = document.getElementById("queryCountLabel");
   const statusNotice = document.getElementById("statusNotice");
@@ -168,11 +187,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     dateToInput.value = localIsoOffset(0);
     syncSingleDateField();
   }
-  if (qs.get("city") && citySelect) {
-    citySelect.value = qs.get("city");
-  }
   if (qs.get("rider")) riderInput.value = qs.get("rider");
   if (qs.get("tournee")) tourneeInput.value = qs.get("tournee");
+  if (citySelect) {
+    citySelect.innerHTML = `<option value="${escHtml(LOCKED_HUB_CITY)}">${escHtml(HUB_CFG.label)}</option>`;
+    citySelect.value = LOCKED_HUB_CITY;
+    citySelect.disabled = true;
+    citySelect.title = `Extension dédiée uniquement à ${HUB_CFG.label}`;
+  }
 
   function setPresetDays(daysVal) {
     presetBtns.forEach((b) => b.classList.toggle("active", b.dataset.days === String(daysVal)));
@@ -1989,16 +2011,11 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
-    if (citySelect && !qs.get("city") && !citySelect.dataset.userChanged) {
-      citySelect.value = cfgRes.config?.city || "mohammedia";
+    if (citySelect) {
+      citySelect.value = LOCKED_HUB_CITY;
     }
-    const activeCity = citySelect?.value || cfgRes.config?.city || "mohammedia";
-    const cityLabel =
-      activeCity === "ALL"
-        ? "Toutes les villes"
-        : activeCity === "casablanca"
-          ? "Casablanca (GOF)"
-          : "Mohammedia (GMH)";
+    const activeCity = LOCKED_HUB_CITY;
+    const cityLabel = activeCity === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)";
     dbConnSubtitle.textContent = `Connecté à ${cfgRes.config.url} (table marjane • ${cityLabel})`;
     if (cfgRes.config?.autoSync !== false) {
       await sendSwMessage({ action: "dbAutoBackfillArchive" }).catch(() => null);
@@ -2358,6 +2375,36 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   }
 
+  const DEAD_URL_TTL_MS = 15 * 60 * 1000;
+  const deadGoFleetUrls = new Map();
+  function isDeadGoFleetUrl(url) {
+    const exp = deadGoFleetUrls.get(url);
+    if (exp && Date.now() < exp) return true;
+    try {
+      const stored = sessionStorage?.getItem?.(`gof_dead_url:${url}`);
+      if (stored && Date.now() < Number(stored)) {
+        deadGoFleetUrls.set(url, Number(stored));
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+  function markDeadGoFleetUrl(url, status) {
+    if (status !== 404 && status !== 410 && status !== 400) return;
+    const until = Date.now() + DEAD_URL_TTL_MS;
+    deadGoFleetUrls.set(url, until);
+    try {
+      sessionStorage?.setItem?.(`gof_dead_url:${url}`, String(until));
+    } catch (_) {}
+  }
+
+  function clearDeadGoFleetUrl(url) {
+    deadGoFleetUrls.delete(url);
+    try {
+      sessionStorage?.removeItem?.(`gof_dead_url:${url}`);
+    } catch (_) {}
+  }
+
   let dashZoneCache = { at: 0, map: {}, diag: null };
   async function fetchGoFleetBulkParcelMap({ forceFresh = false, tourneeIds = [], dates = [] } = {}) {
     if (!forceFresh && Date.now() - dashZoneCache.at < 3 * 60 * 1000 && Object.keys(dashZoneCache.map).length > 0) {
@@ -2365,7 +2412,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
     const map = {};
     let loginRequired = false;
-    const discoveredZoneIds = new Set(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"]);
+    const preFetchedZones = new Set(["8", "4"]);
+    const discoveredZoneIds = new Set(["8", "4"]);
     const discoveredTourneeIds = new Set(
       (Array.isArray(tourneeIds) ? tourneeIds : [])
         .map((id) => String(id || "").trim())
@@ -2373,7 +2421,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     );
     const baseUrls = [
       "https://tms.marjanemall.ma/Caissier/Caissier/TraitementLivreurList",
-      "https://tms.marjanemall.ma/Hub/Consultation/ZoneColisList",
+      "https://tms.marjanemall.ma/Hub/Consultation/ZoneColisList?zoneId=8",
+      "https://tms.marjanemall.ma/Hub/Consultation/ZoneColisList?zoneId=4",
       "https://tms.marjanemall.ma/Hub/TraitementRetour",
     ];
     if (forceFresh && Array.isArray(dates) && dates.length > 0) {
@@ -2387,13 +2436,18 @@ document.addEventListener("DOMContentLoaded", async () => {
     const baseWorker = async () => {
       while (bCursor < baseUrls.length && !loginRequired) {
         const url = baseUrls[bCursor++];
+        if (!forceFresh && isDeadGoFleetUrl(url)) continue;
         try {
           const resp = await fetchWithTimeout(url, { credentials: "include" }, 10000);
           if ((resp.url || "").toLowerCase().includes("/account/login")) {
             loginRequired = true;
             break;
           }
-          if (!resp.ok) continue;
+          if (!resp.ok) {
+            markDeadGoFleetUrl(url, resp.status);
+            continue;
+          }
+          clearDeadGoFleetUrl(url);
           const html = await resp.text();
           if (/input[^>]+type=["']password["']/i.test(html)) {
             loginRequired = true;
@@ -2422,22 +2476,28 @@ document.addEventListener("DOMContentLoaded", async () => {
     let zonesScanned = [];
     let zoneCards = 0;
     if (!loginRequired) {
-      zonesScanned = Array.from(discoveredZoneIds).slice(0, 30);
+      zonesScanned = Array.from(discoveredZoneIds)
+        .filter((zId) => !preFetchedZones.has(zId))
+        .slice(0, 30);
       await Promise.all(
         zonesScanned.map(async (zId) => {
+          const zUrl = `https://tms.marjanemall.ma/Hub/Consultation/ZoneColisList?zoneId=${encodeURIComponent(zId)}`;
+          if (!forceFresh && isDeadGoFleetUrl(zUrl)) return;
           try {
-            const resp = await fetchWithTimeout(
-              `https://tms.marjanemall.ma/Hub/Consultation/ZoneColisList?zoneId=${encodeURIComponent(zId)}`,
-              { credentials: "include" },
-              10000
-            );
-            if (!resp.ok || (resp.url || "").toLowerCase().includes("/account/login")) return;
+            const resp = await fetchWithTimeout(zUrl, { credentials: "include" }, 10000);
+            if ((resp.url || "").toLowerCase().includes("/account/login")) return;
+            if (!resp.ok) {
+              markDeadGoFleetUrl(zUrl, resp.status);
+              return;
+            }
+            clearDeadGoFleetUrl(zUrl);
             const html = await resp.text();
             if (/input[^>]+type=["']password["']/i.test(html)) return;
             zoneCards += indexParcelCardsFromHtml(html, map);
           } catch (_) {}
         })
       );
+      zonesScanned = [...Array.from(preFetchedZones), ...zonesScanned];
     }
 
     let tourneesScanned = 0;
@@ -2536,10 +2596,16 @@ document.addEventListener("DOMContentLoaded", async () => {
     const missingTourneeIds = new Set();
     const missingDates = new Set();
     targetRows.forEach((row, rIdx) => {
+      const rowCityVal = String(row.city || "").toLowerCase();
+      if (rowCityVal && rowCityVal !== LOCKED_HUB_CITY) return;
       const list = Array.isArray(row.non_delivered_parcels) ? row.non_delivered_parcels : [];
       list.forEach((p, pIdx) => {
-        if (p && p.colis && (!p.client || !cleanPhoneDisplay(p.telephone) || !p.prix)) {
-          missingTargets.push({ rIdx, row, parcel: p, pIdx, code: String(p.colis).trim().toUpperCase() });
+        if (!p || !p.colis) return;
+        const code = String(p.colis).trim().toUpperCase();
+        // Only query GoFleet for this extension's own hub parcels (GMH in Mohammedia, GOF in Casa)
+        if (/^G[A-Z]{2}\d/i.test(code) && !code.startsWith(LOCKED_HUB_PREFIX)) return;
+        if (!p.client || !cleanPhoneDisplay(p.telephone) || !p.prix) {
+          missingTargets.push({ rIdx, row, parcel: p, pIdx, code });
           if (row.tournee_id && /^\d+$/.test(String(row.tournee_id).trim())) {
             missingTourneeIds.add(String(row.tournee_id).trim());
           }
@@ -2756,7 +2822,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         await sendSwMessage({
           action: "dbSaveNonDelivered",
           dateIso: row.work_date,
-          city: row.city || "",
+          city: row.city || LOCKED_HUB_CITY,
           ridersMap: {
             [row.rider_name]: {
               livreur: row.rider_name,
@@ -2857,11 +2923,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
   if (citySelect) {
-    citySelect.addEventListener("change", () => {
-      citySelect.dataset.userChanged = "1";
-      state.lastAiDatasetSig = "";
-      loadFromDatabase();
-    });
+    citySelect.value = LOCKED_HUB_CITY;
+    citySelect.disabled = true;
   }
   [dateFromInput, dateToInput].forEach((inp) => {
     inp.addEventListener("change", () => {
@@ -3187,7 +3250,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (updateBannerDetail) {
         updateBannerDetail.textContent = st.commitMessage
           ? `${st.commitMessage} — Téléchargez le ZIP ou lancez update-gofleet.bat puis rechargez l'extension.`
-          : "Nouvelle version disponible sur GitHub (mohammedia).";
+          : `Nouvelle version disponible sur GitHub (${st.branch || HUB_CFG.branch || "mohammedia"}).`;
       }
     } else {
       updateBanner.style.display = "none";
@@ -3209,7 +3272,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (res?.ok && res.state) {
         applyDashboardUpdateState(res.state);
         if (!res.state.hasUpdate) {
-          showNotice("info", `✅ GoFleet Enhancer v${res.state.localVersion} est à jour (${res.state.latestSha || "mohammedia"}).`);
+          showNotice("info", `✅ GoFleet Enhancer v${res.state.localVersion} est à jour (${res.state.latestSha || res.state.branch || HUB_CFG.branch || "mohammedia"}).`);
         }
       } else {
         showNotice("warn", `⚠️ Impossible de vérifier les mises à jour : ${res?.error || "Hors-ligne"}`);

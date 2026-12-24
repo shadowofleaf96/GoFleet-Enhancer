@@ -1,3 +1,4 @@
+import { HUB_META } from "./hub_meta.js";
 import {
   getSupabaseConfig,
   saveSupabaseConfig,
@@ -9,6 +10,7 @@ import {
   fetchDayArchiveFromSupabase,
   mapMarjaneRowsToDeliveryBoys,
   mapMarjaneRowsToNonDeliveredMap,
+  isParcelCodeAllowedForHub,
 } from "./supabase_db.js";
 import {
   checkForExtensionUpdate,
@@ -66,11 +68,7 @@ chrome.runtime.onMessage.addListener((request, sender) => {
   if (request.action === "storeRefusedColis") {
     chrome.storage.local.get({ refusedColis: [] }, (result) => {
       const filteredData = request.data.filter(
-        (item) =>
-          item.colis &&
-          ["GOF", "GMH", "GMK", "GFS", "GTG", "GRB"].some((prefix) =>
-            item.colis.startsWith(prefix)
-          )
+        (item) => item.colis && isParcelCodeAllowedForHub(item.colis, HUB_META?.city)
       );
 
       const existingColisNumbers = new Set(
@@ -136,6 +134,7 @@ chrome.runtime.onMessage.addListener((request, sender) => {
           });
           parcels.forEach((p) => {
             if (!p || !p.colis) return;
+            if (!isParcelCodeAllowedForHub(p.colis, HUB_META?.city)) return;
             const pIso = parseIsoDateOrNull(p.date);
             if (pIso && pIso !== dateIso) return; // Never re-stamp another day's parcel onto dateIso
             const pTid = p.tourneeId && p.tourneeId !== "N/A" ? String(p.tourneeId).trim() : "";
@@ -386,7 +385,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
         case "dbSetCity": {
           const curr = await getSupabaseConfig();
-          const saved = await saveSupabaseConfig({ ...curr, city: request.city });
+          const targetCity = HUB_META?.city || request.city;
+          const saved = await saveSupabaseConfig({ ...curr, city: targetCity });
           sendResponse({ ok: true, config: saved });
           return;
         }
@@ -426,7 +426,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         case "dbDeduplicateMarjane": {
           const res = await deduplicateMarjaneInSupabase();
           if (res?.ok) {
-            await chrome.storage.local.set({ gofleet_db_dedup_v7_done: true });
+            await chrome.storage.local.set({ gofleet_db_dedup_v8_done: true });
           }
           sendResponse(res);
           return;
@@ -560,8 +560,9 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   return true;
 });
 
-// One-time test data seed from test-seed-data.json when extension storage is empty
+// One-time test data seed from test-seed-data.json when Mohammedia extension storage is empty
 async function seedExtensionTestDataIfNeeded() {
+  if (HUB_META?.city && HUB_META.city !== "mohammedia") return false;
   try {
     const existing = await chrome.storage.local.get({
       gofleet_test_seed_20261125_v2_done: false,

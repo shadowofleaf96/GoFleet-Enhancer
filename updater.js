@@ -1,10 +1,13 @@
 // Auto-update checker & downloader for GoFleet Enhancer (MV3 ES module)
+import { HUB_META } from "./hub_meta.js";
 
 export const GITHUB_OWNER = "shadowofleaf96";
 export const GITHUB_REPO = "GoFleet-Enhancer";
-export const GITHUB_BRANCH = "mohammedia";
+export const HUB_FOLDER = HUB_META?.folder || (HUB_META?.city === "casablanca" ? "casa" : "mohammedia");
+export const GITHUB_BRANCH = HUB_META?.branch || (HUB_META?.city === "casablanca" ? "casa-main" : "mohammedia");
 
 export const REMOTE_MANIFEST_URL = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}/manifest.json`;
+export const REMOTE_SUBDIR_MANIFEST_URL = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/${GITHUB_BRANCH}/${HUB_FOLDER}/manifest.json`;
 export const REMOTE_COMMITS_URL = `https://api.github.com/repos/${GITHUB_OWNER}/${GITHUB_REPO}/commits/${GITHUB_BRANCH}`;
 export const DOWNLOAD_ZIP_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/archive/refs/heads/${GITHUB_BRANCH}.zip`;
 export const REPO_BRANCH_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}/tree/${GITHUB_BRANCH}`;
@@ -62,7 +65,10 @@ export async function checkForExtensionUpdate({ force = false, notify = true } =
 
   try {
     const bust = `_t=${nowMs}`;
-    const manResp = await fetch(`${REMOTE_MANIFEST_URL}?${bust}`, { cache: "no-store" });
+    let manResp = await fetch(`${REMOTE_MANIFEST_URL}?${bust}`, { cache: "no-store" });
+    if (manResp.status === 404 && REMOTE_SUBDIR_MANIFEST_URL !== REMOTE_MANIFEST_URL) {
+      manResp = await fetch(`${REMOTE_SUBDIR_MANIFEST_URL}?${bust}`, { cache: "no-store" });
+    }
     if (!manResp.ok) {
       throw new Error(`Manifest HTTP ${manResp.status}`);
     }
@@ -112,6 +118,7 @@ export async function checkForExtensionUpdate({ force = false, notify = true } =
       commitMessage,
       commitDate,
       hasUpdate,
+      branch: GITHUB_BRANCH,
       reason: versionBumped ? "version" : commitAhead ? "commit" : "up_to_date",
       downloadUrl: DOWNLOAD_ZIP_URL,
       releaseUrl: REPO_BRANCH_URL,

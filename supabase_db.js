@@ -1,7 +1,10 @@
 // Unified Supabase PostgREST client for GoFleet Enhancer ("marjane" table, MV3 ES module)
+import { HUB_META } from "./hub_meta.js";
 
 export const SUPABASE_TABLE = "marjane";
-export const DEFAULT_CITY = "mohammedia";
+export const DEFAULT_CITY = HUB_META?.city === "casablanca" ? "casablanca" : "mohammedia";
+export const ACTIVE_HUB_PREFIX = HUB_META?.prefix === "GOF" ? "GOF" : "GMH";
+export const HUB_LOCKED = Boolean(HUB_META?.city);
 
 export const SUPABASE_CONFIG_KEYS = {
   url: "gofleet_supabase_url",
@@ -24,8 +27,19 @@ export function formatCityLabel(city) {
   return c === "casablanca" ? "Casablanca (GOF)" : "Mohammedia (GMH)";
 }
 
+export function isParcelCodeAllowedForHub(code, activeCity = DEFAULT_CITY) {
+  const clean = String(code || "").trim().toUpperCase();
+  if (!clean) return false;
+  const targetPrefix = normalizeCity(activeCity) === "casablanca" ? "GOF" : "GMH";
+  if (clean.startsWith(targetPrefix)) return true;
+  const foreignPrefixes = ["GOF", "GMH", "GMK", "GFS", "GTG", "GRB"].filter((p) => p !== targetPrefix);
+  if (foreignPrefixes.some((p) => clean.startsWith(p))) return false;
+  if (/^G[A-Z]{2}\d/i.test(clean)) return false;
+  return true;
+}
+
 export function detectCityFromParcels(parcelsOrMap, fallbackCity = DEFAULT_CITY) {
-  const fb = normalizeCity(fallbackCity);
+  const fb = fallbackCity === "" ? "" : normalizeCity(fallbackCity);
   const parcels = [];
   if (Array.isArray(parcelsOrMap)) {
     parcels.push(...parcelsOrMap);
@@ -199,7 +213,7 @@ function mergeParcelListsPreservingDetails(dbParcels, incParcels) {
   return Array.from(out.values());
 }
 
-function cleanParcelsArray(parcels, targetIso, targetTourneeId) {
+function cleanParcelsArray(parcels, targetIso, targetTourneeId, activeCity = DEFAULT_CITY) {
   const list = Array.isArray(parcels) ? parcels : [];
   const tKey = normalizeTourneeKey(targetTourneeId);
   const frDate = isoToFr(targetIso);
@@ -209,6 +223,7 @@ function cleanParcelsArray(parcels, targetIso, targetTourneeId) {
     if (!p || !p.colis) continue;
     const code = String(p.colis).trim().toUpperCase();
     if (!code || code.startsWith("RET")) continue;
+    if (!isParcelCodeAllowedForHub(code, activeCity)) continue;
 
     const st = String(p.statut || "").toLowerCase();
     if (
@@ -277,7 +292,7 @@ export async function getSupabaseConfig() {
   const envReady = Boolean(envCfg.url && envCfg.key);
   const storedAuto = res[SUPABASE_CONFIG_KEYS.autoSync];
   const storedCity = normalizeCity(res[SUPABASE_CONFIG_KEYS.city], { fallback: "" });
-  const resolvedCity = normalizeCity(storedCity || envCfg.city || DEFAULT_CITY);
+  const resolvedCity = HUB_LOCKED ? DEFAULT_CITY : normalizeCity(storedCity || envCfg.city || DEFAULT_CITY);
   if (envReady) {
     return {
       url: envCfg.url,
@@ -413,7 +428,9 @@ export function buildMarjaneRows(workDate, deliveryBoys, ridersMap = null, { cit
   const isoDate = parseIsoOrNull(workDate);
   if (!isoDate || !Array.isArray(deliveryBoys)) return [];
 
-  const dayCity = detectCityFromParcels(ridersMap, city || DEFAULT_CITY);
+  const dayCity = HUB_LOCKED
+    ? DEFAULT_CITY
+    : detectCityFromParcels(ridersMap, city || DEFAULT_CITY);
 
   const ndByTournee = new Map();
   const ndByRider = new Map();
@@ -483,7 +500,7 @@ export function buildMarjaneRows(workDate, deliveryBoys, ridersMap = null, { cit
         nonLivree === 0
           ? []
           : ndMatch
-            ? cleanParcelsArray(ndMatch.parcels || [], isoDate, boy.tourneeId)
+            ? cleanParcelsArray(ndMatch.parcels || [], isoDate, boy.tourneeId, dayCity)
             : null;
 
       if (Array.isArray(parcels)) {
@@ -524,8 +541,20 @@ export async function saveRidersDayToSupabase(workDate, deliveryBoys, { ridersMa
   if (!cfg.url || !cfg.key) return { ok: false, skipped: true, reason: "unconfigured" };
   if (requireAutoSync && !cfg.autoSync) return { ok: false, skipped: true, reason: "autosync_disabled" };
 
+  // Dedicated hub safety guard: Mohammedia extension only writes 'mohammedia' (GMH); Casa extension only writes 'casablanca' (GOF).
+  const detectedFromParcels = detectCityFromParcels(ridersMap, "");
+  if (HUB_LOCKED && detectedFromParcels && detectedFromParcels !== DEFAULT_CITY) {
+    return { ok: false, skipped: true, reason: "foreign_hub_parcels", detectedCity: detectedFromParcels };
+  }
+  const requestedCity = city ? normalizeCity(city, { fallback: "" }) : "";
+  if (HUB_LOCKED && requestedCity && requestedCity !== DEFAULT_CITY) {
+    return { ok: false, skipped: true, reason: "foreign_hub_city", requestedCity };
+  }
+
   const hasCityCol = await hasMarjaneCityColumn(cfg);
-  const resolvedCity = normalizeCity(city || detectCityFromParcels(ridersMap, cfg.city || DEFAULT_CITY));
+  const resolvedCity = HUB_LOCKED
+    ? DEFAULT_CITY
+    : normalizeCity(city || detectCityFromParcels(ridersMap, cfg.city || DEFAULT_CITY));
   const rawRows = buildMarjaneRows(workDate, deliveryBoys, ridersMap, { city: resolvedCity, includeCity: hasCityCol });
   if (rawRows.length === 0) return { ok: true, count: 0 };
 
@@ -742,7 +771,14 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
     let tKey = normalizeTourneeKey(entry.tourneeId);
     if (!rIso || !rKey) continue;
 
-    const entryCity = normalizeCity(entry.city || detectCityFromParcels(entry.parcels, fallbackCity));
+    const entryCity = HUB_LOCKED
+      ? DEFAULT_CITY
+      : normalizeCity(entry.city || detectCityFromParcels(entry.parcels, fallbackCity));
+    const detectedEntryCity = detectCityFromParcels(entry.parcels, "");
+    if (HUB_LOCKED && detectedEntryCity && detectedEntryCity !== DEFAULT_CITY) {
+      skippedAlreadySaved++;
+      continue;
+    }
 
     // Check existing DB row for (entryCity, rIso, rKey) or (entryCity, rIso, tKey) to resolve placeholders & prevent duplicates
     const dbRows = !forceOverwrite || isPlaceholderRiderName(riderName) ? await getDbRowsForDate(rIso, entryCity) : [];
@@ -760,7 +796,11 @@ export async function saveNonDeliveredToSupabase(workDate, ridersMap, { requireA
       }
     }
 
-    let cleanParcels = cleanParcelsArray(entry.parcels || [], rIso, entry.tourneeId);
+    let cleanParcels = cleanParcelsArray(entry.parcels || [], rIso, entry.tourneeId, entryCity);
+    if (Array.isArray(entry.parcels) && entry.parcels.length > 0 && cleanParcels.length === 0) {
+      // All parcels belonged to foreign hub or returns — skip polluting this hub's DB row
+      continue;
+    }
 
     const sameRiderRows = dbRows.filter((row) => normalizeRiderKey(row.rider_key || row.rider_name) === rKey);
     const exactMatch =
@@ -889,7 +929,9 @@ export async function searchMarjaneInSupabase({ city = "", dateFrom = "", dateTo
   }
 
   const hasCityCol = await hasMarjaneCityColumn(cfg);
-  const targetCity = normalizeCity(city || cfg.city || DEFAULT_CITY, { allowAll: true, fallback: cfg.city || DEFAULT_CITY });
+  const targetCity = HUB_LOCKED
+    ? DEFAULT_CITY
+    : normalizeCity(city || cfg.city || DEFAULT_CITY, { allowAll: true, fallback: cfg.city || DEFAULT_CITY });
 
   const params = new URLSearchParams();
   params.set(
@@ -1117,7 +1159,7 @@ export async function fetchDayArchiveFromSupabase(dateIso, { city = "" } = {}) {
   const cfg = await getSupabaseConfig();
   if (!cfg.url || !cfg.key) return { found: false, skipped: true };
 
-  const targetCity = normalizeCity(city || cfg.city || DEFAULT_CITY);
+  const targetCity = HUB_LOCKED ? DEFAULT_CITY : normalizeCity(city || cfg.city || DEFAULT_CITY);
   const rows = await searchMarjaneInSupabase({ city: targetCity, dateFrom: targetIso, dateTo: targetIso, limit: 200 });
   if (rows.length === 0) return { found: false };
 
@@ -1150,12 +1192,18 @@ export async function deduplicateMarjaneInSupabase() {
       "select",
       `id,${hasCityCol ? "city," : ""}work_date,rider_name,rider_key,tournee_id,tournee_key,total_colis,livree,non_livree,ajourne,annule,retour_recupere,retour_non_recupere,delivery_rate,non_delivered_parcels,updated_at`
     );
+    if (HUB_LOCKED && hasCityCol) {
+      p.append("city", `eq.${DEFAULT_CITY}`);
+    }
     p.set("order", "work_date.asc,updated_at.desc");
     p.set("limit", String(pageSize));
     if (offset > 0) p.set("offset", String(offset));
     const chunk = await supabaseRequest(cfg, `${SUPABASE_TABLE}?${p.toString()}`, { method: "GET" });
     const list = Array.isArray(chunk) ? chunk : [];
-    rows.push(...list);
+    for (const item of list) {
+      if (HUB_LOCKED && hasCityCol && item.city && normalizeCity(item.city) !== DEFAULT_CITY) continue;
+      rows.push(item);
+    }
     if (list.length < pageSize) break;
     offset += list.length;
   }
@@ -1182,6 +1230,7 @@ export async function deduplicateMarjaneInSupabase() {
   const mergeWinnerFields = (winner, allInGroup, forceWinnerDateIso = null) => {
     const targetIso = forceWinnerDateIso || parseIsoOrNull(winner.work_date) || winner.work_date;
     const targetTid = winner.tournee_id || (winner.tournee_key !== "NONE" ? winner.tournee_key : null);
+    const wCity = rowCity(winner);
 
     let maxTotal = Number(winner.total_colis) || 0;
     let maxLivree = Number(winner.livree) || 0;
@@ -1190,7 +1239,7 @@ export async function deduplicateMarjaneInSupabase() {
 
     const parcelsByCode = new Map();
     const ingestParcels = (list) => {
-      const cleaned = cleanParcelsArray(list || [], targetIso, targetTid);
+      const cleaned = cleanParcelsArray(list || [], targetIso, targetTid, wCity);
       for (const cp of cleaned) {
         if (!cp?.colis) continue;
         const k = cp.colis.toUpperCase();
@@ -1398,6 +1447,8 @@ export async function deduplicateMarjaneInSupabase() {
       headers: { Prefer: "return=minimal" },
       body: JSON.stringify(patchData),
     });
+    const winIdx = survivors.indexOf(winner);
+    if (winIdx !== -1) survivors[winIdx] = { ...winner, ...patchData };
 
     for (let i = 1; i < sorted.length; i++) {
       const loser = sorted[i];
@@ -1405,10 +1456,14 @@ export async function deduplicateMarjaneInSupabase() {
         method: "DELETE",
         headers: { Prefer: "return=minimal" },
       });
+      deletedKeys.add(rowIdentity(loser));
       deletedDuplicates++;
     }
     mergedGroups++;
   }
+
+  // Use post-merge survivors for Pass 3 so rows merged in Pass 0/1/2 don't wait for a second run
+  const activeRows = survivors.filter((r) => !deletedKeys.has(rowIdentity(r)));
 
   // Build cross-row known parcel info index (client, phone, price, clean address) so duplicate codes
   // AND same-order root siblings (client/phone/address only, never price) propagate everywhere
@@ -1418,7 +1473,7 @@ export async function deduplicateMarjaneInSupabase() {
   };
   const globalKnownByCode = new Map();
   const globalKnownByOrderRoot = new Map();
-  for (const r of rows) {
+  for (const r of activeRows) {
     if (deletedKeys.has(rowIdentity(r))) continue;
     const rawParcels = Array.isArray(r.non_delivered_parcels) ? r.non_delivered_parcels : [];
     for (const p of rawParcels) {
@@ -1453,7 +1508,7 @@ export async function deduplicateMarjaneInSupabase() {
   // repair livree + non_livree > total_colis, retag city, clean corrupted phone/address values,
   // and propagate known client/phone/price across duplicate parcel codes in marjane
   let repairedRows = 0;
-  for (const r of rows) {
+  for (const r of activeRows) {
     if (deletedKeys.has(rowIdentity(r))) continue;
     if (isPlaceholderRiderName(r.rider_name || r.rider_key)) {
       await supabaseRequest(cfg, `${SUPABASE_TABLE}?${buildRowPatchQuery(r)}`, {
